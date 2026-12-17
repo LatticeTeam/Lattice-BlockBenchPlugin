@@ -1684,7 +1684,13 @@
       if (light.bone != null) ref(light.bone, "light.bone");
       vector(light.position, "light.position");
       vector(light.rotation, "light.rotation");
-      if (!["point", "area", "volumetric"].includes(light.type ?? "point")) throw Error("light.type");
+      if (!["point", "area", "volumetric", "spot"].includes(light.type ?? "point")) throw Error("light.type");
+      if (light.type === "spot") {
+        const outer = light.outer_angle ?? 25;
+        finite(outer, "light.outer_angle", 0, 90);
+        if (outer === 0 || outer === 90) throw Error("聚光灯外半角必须大于 0° 且小于 90°");
+        finite(light.inner_angle ?? 15, "light.inner_angle", 0, outer);
+      }
       if (!/^#[0-9a-f]{6}$/i.test(light.color ?? "#ffffff")) throw Error("light.color: hex RGB");
       finite(light.intensity ?? 4, "light.intensity", 0, 1e6);
       finite(light.range ?? 256, "light.range", .001, 1e6);
@@ -5299,7 +5305,7 @@
       id: "kasuga_light", title: `光源 · ${node.name}`,
       form: {
         enabled: {label: "启用", type: "checkbox", value: light.enabled !== false},
-        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光"}, value: light.type ?? "point"},
+        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光", spot: "聚光灯"}, value: light.type ?? "point"},
         color: {label: "颜色 / HEX", type: "color", colorpicker, value: light.color ?? "#ffffff"},
         use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: light.temperature !== undefined},
         temperature: {label: "色温（K）", type: "number", value: light.temperature ?? 6500, min: 1000, max: 40000},
@@ -5308,6 +5314,8 @@
         width: {label: "面光宽度（像素）", type: "number", value: light.width ?? 16, min: .001, max: 1e6},
         height: {label: "面光高度（像素）", type: "number", value: light.height ?? 16, min: .001, max: 1e6},
         two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: !!light.two_sided},
+        inner_angle: {label: "聚光灯内半角（°）", type: "number", value: light.inner_angle ?? 15, min: 0, max: 89.99, condition: form => form.type === "spot"},
+        outer_angle: {label: "聚光灯外半角（°）", type: "number", value: light.outer_angle ?? 25, min: .01, max: 89.99, condition: form => form.type === "spot"},
         density: {label: "体积介质密度（每方块）", type: "number", value: light.density ?? .08, min: 0, max: 100},
         anisotropy: {label: "体积散射各向异性", type: "number", value: light.anisotropy ?? 0, min: -.9, max: .9},
       },
@@ -5317,6 +5325,10 @@
           values.color = typeof values.color === "string" ? values.color : values.color.toHexString();
           const next = {...light, ...values};
           if (!use_temperature) delete next.temperature;
+          if (next.type !== "spot") {
+            delete next.inner_angle;
+            delete next.outer_angle;
+          }
           saveNode(node, "lattice_light", next, "编辑 Lattice 光源");
           this.hide();
         })();
@@ -5651,10 +5663,23 @@
       const node = locatorList().find((entry) => entry.uuid === light.id);
       const color = lightTint(light);
       const object = new THREE.Group();
-      const geometry = light.type === "area" ? new THREE.PlaneGeometry(light.width ?? 16, light.height ?? 16)
-        : new THREE.SphereGeometry(light.type === "volumetric" ? light.range ?? 256 : 2, 16, 10);
+      const range = light.range ?? 256;
+      let geometry;
+      if (light.type === "spot") {
+        const angle = (light.outer_angle ?? 25) * Math.PI / 180;
+        const penumbra = 1 - (light.inner_angle ?? 15) / (light.outer_angle ?? 25);
+        const spot = new THREE.SpotLight(color, light.intensity ?? 4, range, angle, penumbra, 2);
+        spot.target.position.set(0, 0, 1);
+        object.add(spot, spot.target);
+        const depth = range * Math.cos(angle);
+        geometry = new THREE.ConeGeometry(range * Math.sin(angle), depth, 24, 1, true);
+        geometry.rotateX(-Math.PI / 2).translate(0, 0, depth / 2);
+      } else {
+        geometry = light.type === "area" ? new THREE.PlaneGeometry(light.width ?? 16, light.height ?? 16)
+          : new THREE.SphereGeometry(light.type === "volumetric" ? range : 2, 16, 10);
+        object.add(new THREE.PointLight(color, light.intensity ?? 4, range, 2));
+      }
       object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .6, depthWrite: false})));
-      object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
       object.visible = light.enabled !== false;
       object.name = "Lattice light: " + light.id;
       overlay.add(object);
