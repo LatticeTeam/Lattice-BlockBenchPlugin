@@ -89,6 +89,16 @@ bbmodel 同时保存 unhandled_root_fields.lattice 同源备份，打开时优�
 npm test
 ```
 
+Agent 开发时可使用浏览器工作流工具，一条命令准备/启动本地网页 Blockbench、加载当前工作区插件并用 Playwright 驱动真实 UI（详见 [doc/agent-browser.md](doc/agent-browser.md)）：
+
+```sh
+node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs
+# 或
+npm run agent:browser:example
+```
+
+首次运行需要 `git` 与网络：工具会默认浅克隆官方 Blockbench 仓库（`https://github.com/JannisX11/blockbench.git`，默认 tag `v5.2.4`）到 `build/agent-browser/blockbench-src`，再缓存构建到 `build/agent-browser/blockbench-web`（均已在 `.gitignore` 中忽略）。可用 `BLOCKBENCH_REPO_URL` / `--repo`、`BLOCKBENCH_REF` / `BLOCKBENCH_VERSION` / `--ref` 覆盖镜像或版本，或用 `BLOCKBENCH_SRC` / `--source` 指定已有本地源码、`BLOCKBENCH_WEB_DIR` 指定已构建 web 目录；也可以用 `npm run agent:browser:serve` 启动常驻服务，再用 `BLOCKBENCH_URL=http://127.0.0.1:8794` 跑下面已有的宿主测试，结束后 `npm run agent:browser:stop`。工具单元测试为 `npm run test:agent-browser`。
+
 真实宿主测试使用官方 Blockbench 的本地网页构建，以及测试环境提供的 Playwright：
 
 ```sh
