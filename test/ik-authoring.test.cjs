@@ -212,7 +212,7 @@ function host(groups, metadata = {}) {
   const Language = { data: {}, addTranslations(language, entries) { Object.assign(this.data, entries); } };
   const context = vm.createContext({ Group, Locator: { all: [] }, Modes,
     Vue,NumSlider,Toolbar,BarItems,Toolbars,Action,Menu,Language,
-    Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) },
+    Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) }, isApp: metadata.isApp === true,
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
     Dialog, guid: () => "30000000-0000-4000-8000-000000000001",
@@ -760,6 +760,155 @@ test("IK mode renders the lib IK empty panel with no legacy fields or prompts an
   assert.deepEqual(h2.errors, []);
   assert.equal(h2.api.capture().ik.asset.chains.length, 1);
   assert.ok(h2.groups.every(g => !g.lattice_components.ik));
+});
+
+test("component panel uses LATTICE title and top-level IK/physics/sync tabs with retained content", () => {
+  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  assert.match(source, /name:\s*"LATTICE"/);
+  assert.ok(!source.includes('name: "Lattice 骨骼组件"'));
+  const f = fixture(), h = host(f.groups, { isApp: true });
+  h.groups.forEach((g) => (g.lattice_bone = {}));
+  const root = new Node("div"),
+    configPanel = {
+      node: root, toolbars: [], width: 350, folded: false, update() {},
+      addToolbar(toolbar, anchorId) {
+        const anchor = Node.all.findLast((n) => n.attributes.toolbar_id === anchorId && n.parentNode);
+        if (anchor) {
+          toolbar.label_node = Object.assign(new Node("p"), { className: "panel_toolbar_label", textContent: toolbar.name });
+          anchor.after(toolbar.label_node, toolbar.node);
+        }
+        this.toolbars.push(toolbar);
+      },
+    };
+  h.api.setConfigPanel(configPanel);
+  h.api.refreshConfig(true);
+  const find = (node, predicate, out = []) => {
+    if (typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) find(child, predicate, out);
+    return out;
+  };
+  const tabBar = root.children[0];
+  assert.ok((tabBar.className || "").split(" ").includes("kasuga-tabs"));
+  const [ikTab, physicsTab, syncTab] = tabBar.children;
+  assert.deepEqual(tabBar.children.map((node) => node.textContent), ["IK 配置", "物理配置", "同步设置"]);
+  assert.ok((ikTab.className || "").split(" ").includes("is-active"));
+  assert.ok((physicsTab.className || "").split(" ").includes("kasuga-tab"));
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
+  assert.equal(find(tabBar, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
+  const modeBefore = h.Modes.id;
+  syncTab.onclick();
+  assert.equal(h.Modes.id, modeBefore);
+  assert.ok((syncTab.className || "").split(" ").includes("is-active"));
+  assert.ok(!(ikTab.className || "").split(" ").includes("is-active"));
+  const syncDetails = find(root, (n) => n.dataset?.section === "live-sync")[0];
+  assert.ok(syncDetails);
+  assert.ok((syncDetails.className || "").split(" ").includes("kasuga-live-sync"));
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-service-status").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-client-status").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-port-input").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "restart-live-service").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "choose-client").length);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "batch-sync").length, 0);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "live-command").length, 0);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "copy-game-command").length, 0);
+  assert.ok(!find(syncDetails, (n) => /游戏内执行|同步全部已启用工程|（弹窗）/.test(n.textContent || "")).length);
+  for (const labelText of ["端口号", "游戏内id", "预览命令"]) {
+    const label = find(
+      syncDetails,
+      (n) =>
+        n.tagName === "label" &&
+        (n.className || "").split(" ").includes("kasuga-label") &&
+        n.textContent === labelText,
+    )[0];
+    assert.ok(label, labelText + " must use the IK kasuga-label");
+    assert.ok(
+      (label.parentNode?.className || "").split(" ").includes("kasuga-field"),
+      labelText + " must be wrapped in a kasuga-field",
+    );
+    assert.ok(
+      find(
+        label.parentNode,
+        (child) =>
+          child !== label &&
+          (child.tagName === "input" ||
+            (child.className || "").split(" ").includes("numeric_input")),
+      ).length,
+      labelText + " field must contain the input control",
+    );
+  }
+  assert.equal(
+    find(syncDetails, (n) => (n.className || "").split(" ").includes("kasuga-live-label")).length,
+    0,
+  );
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  // Refresh events while on sync tab must keep the sync tab and its panel content.
+  h.api.refreshConfig(true);
+  assert.ok((find(root, (n) => n.dataset?.action === "sync-mode")[0].className || "").split(" ").includes("is-active"));
+  assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  find(root, (n) => n.dataset?.action === "ik-mode")[0].onclick();
+  assert.equal(h.Modes.id, modeBefore);
+  assert.ok((find(root, (n) => n.dataset?.action === "ik-mode")[0].className || "").split(" ").includes("is-active"));
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
+
+  // Physics tab keeps its DOM and uncommitted edits across a sync detour.
+  h.Modes.options.kasuga_ik_mode = { select() { h.Modes.id = "kasuga_ik_mode"; } };
+  h.Modes.options.kasuga_physics_mode = { select() { h.Modes.id = "kasuga_physics_mode"; } };
+  find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
+  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  const physicsBody = root.children[1].children[0];
+  assert.equal(physicsBody.dataset.tab, "physics");
+  assert.ok((physicsBody.className || "").split(" ").includes("kasuga-tab-panel"));
+  const massRow = find(physicsBody, (n) => n.dataset?.field === "mass")[0];
+  const massInput = find(massRow, (n) => n.tagName === "input" && n.type === "number")[0];
+  massInput.value = "7";
+  massInput.oninput();
+  find(root, (n) => n.dataset?.action === "sync-mode")[0].onclick();
+  assert.equal(find(root, (n) => n.dataset?.field === "mass").length, 0);
+  h.api.refreshConfig(true);
+  find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
+  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(root.children[1].children[0], physicsBody);
+  const restoredMassRow = find(root, (n) => n.dataset?.field === "mass")[0];
+  const restoredMassInput = find(restoredMassRow, (n) => n.tagName === "input" && n.type === "number")[0];
+  assert.equal(restoredMassInput, massInput);
+  assert.equal(restoredMassInput.value, "7");
+});
+
+test("plain edit mode defaults the panel to sync settings content", () => {
+  const f = fixture(), h = host(f.groups);
+  h.groups.forEach((g) => (g.lattice_bone = {}));
+  h.Modes.edit = true;
+  h.Modes.id = "edit";
+  const root = new Node("div"),
+    configPanel = {
+      node: root, toolbars: [], width: 350, folded: false, update() {},
+      addToolbar() {},
+    };
+  h.api.setConfigPanel(configPanel);
+  h.api.refreshConfig(true);
+  const find = (node, predicate, out = []) => {
+    if (typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) find(child, predicate, out);
+    return out;
+  };
+  const tabBar = root.children[0];
+  assert.ok((tabBar.className || "").split(" ").includes("kasuga-tabs"));
+  const active = tabBar.children.find((node) => (node.className || "").split(" ").includes("is-active"));
+  assert.equal(active.dataset.tab, "sync");
+  assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  // IK configuration remains reachable from edit mode without leaving edit mode.
+  tabBar.children.find((node) => node.dataset.action === "ik-mode").onclick();
+  assert.equal(h.Modes.id, "edit");
+  const ikTabBar = root.children[0];
+  assert.ok((ikTabBar.children.find((node) => node.dataset.action === "ik-mode").className || "").split(" ").includes("is-active"));
+  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
 });
 
 test("legacy IK editor strings and functions are removed from the plugin", () => {

@@ -367,52 +367,120 @@ const assert = require("node:assert/strict");
       duplicate.name = "preview-author";
       duplicate.save_path = "/other/preview-author.bbmodel";
       duplicate.saved = true;
+      window.isApp = true;
       KasugaModelComponents.refreshConfig(true);
-      const liveDetails = panel.node.querySelector('details[data-section="live-sync"]');
-      check(liveDetails, "live sync panel missing");
+      check(panel.name === "LATTICE", "panel title must be LATTICE");
+      const tabBar = panel.node.children[0];
+      check(tabBar && tabBar.className.includes("kasuga-tabs"), "tab bar must be the first panel child");
+      check(
+        JSON.stringify([...tabBar.children].map((node) => node.textContent)) ===
+          JSON.stringify(["IK 配置", "物理配置", "同步设置"]),
+        "panel tabs missing or out of order",
+      );
+      const settle = async () => {
+        if (typeof Vue !== "undefined" && Vue.nextTick) await Vue.nextTick();
+      };
+      const syncTabButton = panel.node.querySelector('[data-action="sync-mode"]');
+      const physicsTabButton = panel.node.querySelector('[data-action="physics-mode"]');
+      syncTabButton.click();
+      await settle();
+      check(
+        syncTabButton.className.includes("is-active") &&
+          !physicsTabButton.className.includes("is-active") &&
+          !panel.node.querySelector('[data-action="apply"]'),
+        "sync tab must show only sync content with an active state",
+      );
+      const liveDetails = panel.node.querySelector('.kasuga-live-sync[data-section="live-sync"]');
+      check(liveDetails, "live sync panel missing in sync tab");
+      check(
+        panel.node.querySelector('[data-action="live-service-status"]')?.textContent === "同步服务未启动" &&
+          panel.node.querySelector('[data-action="live-client-status"]')?.textContent === "未连接客户端",
+        "sync panel must show client/service status lines",
+      );
+      check(
+        panel.node.querySelector('[data-action="live-port-input"]') &&
+          panel.node.querySelector(
+            ".kasuga-live-port-field .kasuga-label",
+          )?.textContent === "端口号" &&
+          panel.node.querySelector(
+            ".kasuga-live-port-field .numeric_input input.dark_bordered.focusable_input",
+          ) &&
+          panel.node.querySelector(
+            ".kasuga-live-gameid-field .kasuga-label",
+          )?.textContent === "游戏内id" &&
+          panel.node.querySelector(
+            ".kasuga-live-gameid-field input.dark_bordered.focusable_input.kasuga-live-gameid-input",
+          ) &&
+          panel.node.querySelector(
+            ".kasuga-live-preview-field .kasuga-label",
+          )?.textContent === "预览命令" &&
+          panel.node.querySelector(
+            ".kasuga-live-preview-field input.dark_bordered.focusable_input.kasuga-live-command-input",
+          ) &&
+          panel.node.querySelector('[data-action="restart-live-service"]')?.textContent === "重启同步服务" &&
+          panel.node.querySelector('[data-action="choose-client"]')?.textContent === "选择客户端" &&
+          !panel.node.querySelector('[data-action="batch-sync"]') &&
+          !panel.node.querySelector('[data-action="live-command"]') &&
+          !/游戏内执行|同步全部已启用工程|（弹窗）/.test(panel.node.textContent),
+        "sync panel fields must reuse IK kasuga-field/kasuga-label and native input controls",
+      );
       let liveRows = [...panel.node.querySelectorAll(".kasuga-live-project")];
       check(
-        liveRows.some((row) => row.dataset.savePath === "/preview-author.bbmodel") &&
-          liveRows.some((row) => row.dataset.savePath === "/other/preview-author.bbmodel"),
-        "panel must list every open project and distinguish same names by save path",
+        liveRows.length === 1 &&
+          liveRows[0].dataset.savePath === "/preview-author.bbmodel" &&
+          liveRows[0].dataset.projectUuid === Project.uuid,
+        "sync panel must show only the current project",
       );
       check(
-        liveRows
-          .filter((row) => row.dataset.savePath.includes("preview-author.bbmodel"))
-          .every((row) => /冲突/.test(row.textContent)),
-        "duplicate mapped resource names must mark all conflicts",
+        /冲突/.test(liveRows[0].textContent) &&
+          !/保存路径|映射资源/.test(liveRows[0].textContent) &&
+          !liveRows[0].querySelector(".kasuga-live-project-path") &&
+          !liveRows[0].querySelector(".kasuga-live-resource"),
+        "duplicate mapped resource names must mark the current project conflicted without paths/resources",
       );
-      const dupRow = liveRows.find((row) => row.dataset.projectUuid === duplicate.uuid);
-      const autoBox = dupRow.querySelector('[data-action="toggle-auto-sync"]');
+      const currentRow = () => panel.node.querySelector(".kasuga-live-project");
+      const autoBox = currentRow().querySelector('[data-action="toggle-auto-sync"]');
       check(autoBox && !autoBox.checked, "auto sync must default to off");
+      check(
+        currentRow().querySelector('[data-action="game-id"]')?.placeholder === "(默认为项目名称)" &&
+          currentRow().querySelector('[data-action="preview-command"]')?.value.includes("/lattice_preview place "),
+        "project sync settings must show game id placeholder and preview command",
+      );
       const keysBefore = Object.keys(localStorage).sort();
       autoBox.checked = true;
       autoBox.dispatchEvent(new Event("change"));
+      await settle();
       check(
         JSON.stringify(Object.keys(localStorage).sort()) === JSON.stringify(keysBefore),
         "per-project auto sync state must not be persisted",
       );
-      liveRows = [...panel.node.querySelectorAll(".kasuga-live-project")];
       check(
-        liveRows.find((row) => row.dataset.projectUuid === duplicate.uuid).querySelector('[data-action="project-status"]').textContent === "自动同步中",
+        currentRow().querySelector('[data-action="project-status"]').textContent === "自动同步中",
         "checking auto sync must transition to armed status",
       );
       ModelProject.all.splice(ModelProject.all.indexOf(duplicate), 1);
       Blockbench.dispatchEvent("close_project", { project: duplicate });
-      ModelProject.all.push(duplicate);
       KasugaModelComponents.refreshConfig(true);
-      const reopenedRow = [...panel.node.querySelectorAll(".kasuga-live-project")].find(
-        (row) => row.dataset.projectUuid === duplicate.uuid,
-      );
+      await settle();
       check(
-        reopenedRow &&
-          !reopenedRow.querySelector('[data-action="toggle-auto-sync"]').checked &&
-          reopenedRow.querySelector('[data-action="project-status"]').textContent === "未同步",
+        !/冲突/.test(currentRow().textContent),
+        "closing the conflicting project must clear the conflict",
+      );
+      Blockbench.dispatchEvent("close_project", { project: Project });
+      KasugaModelComponents.refreshConfig(true);
+      await settle();
+      check(
+        !currentRow().querySelector('[data-action="toggle-auto-sync"]').checked &&
+          currentRow().querySelector('[data-action="project-status"]').textContent === "未同步",
         "closing and reopening a project must reset runtime sync state",
       );
-      ModelProject.all.splice(ModelProject.all.indexOf(duplicate), 1);
-      Blockbench.dispatchEvent("close_project", { project: duplicate });
-      KasugaModelComponents.refreshConfig(true);
+      physicsTabButton.click();
+      check(
+        physicsTabButton.className.includes("is-active") &&
+          panel.node.querySelector('[data-action="apply"]') &&
+          !panel.node.querySelector('.kasuga-live-sync[data-section="live-sync"]'),
+        "switching back to physics tab must restore physics content",
+      );
       window.require = originalRequire;
       window.isApp = originalIsApp;
       window.addRecentProject = oldAddRecent;

@@ -2419,12 +2419,52 @@
       fallback, reserved, warning, error: null,
     };
   }
+  // Explicit in-game id typed in the sync panel; the default stays the
+  // normalized project filename so empty input falls back to the mapping above.
+  function normalizeLiveGameId(value) {
+    const raw = value == null ? "" : String(value).trim();
+    if (!raw) return { ok: true, id: null, empty: true, error: null };
+    const normalized = raw.normalize("NFKC").toLowerCase();
+    if (
+      normalized.length > 80 ||
+      !/^[a-z0-9][a-z0-9_.-]*$/.test(normalized) ||
+      normalized.includes("..")
+    )
+      return {
+        ok: false,
+        id: null,
+        empty: false,
+        error:
+          "游戏内 id 需以小写英文或数字开头，只含 a-z、0-9、_、-、.，且不能包含 ..",
+      };
+    if (Object.prototype.hasOwnProperty.call(LIVE_RESERVED_SLUGS, normalized))
+      return {
+        ok: false,
+        id: null,
+        empty: false,
+        error: `游戏内 id“${normalized}”是保留名，请换一个名称`,
+      };
+    return { ok: true, id: normalized, empty: false, error: null };
+  }
   function resolveProjectResources(projects, options = {}) {
     const list = Array.isArray(projects) ? projects : [];
+    const gameIdFor =
+      typeof options.gameIdFor === "function" ? options.gameIdFor : null;
     const entries = list.map((project, index) => {
       const savePath =
         project && typeof project.save_path === "string" ? project.save_path : "";
       const mapping = resolveProjectResource(savePath, options);
+      if (gameIdFor && mapping.ok) {
+        const override = normalizeLiveGameId(gameIdFor(project));
+        if (override.ok && override.id) {
+          mapping.slug = override.id;
+          mapping.resource = `lattice_live:models/${override.id}.bbmodel`;
+          mapping.command = `/lattice_preview place ${override.id}`;
+          mapping.fallback = false;
+          mapping.reserved = false;
+          mapping.warning = null;
+        }
+      }
       const displayName =
         project &&
         (project.name ||
@@ -3541,6 +3581,10 @@
   function createLiveSyncSession(options = {}) {
     const getProjects =
         typeof options.getProjects === "function" ? options.getProjects : () => [],
+      getGameIdOverride =
+        typeof options.getGameIdOverride === "function"
+          ? options.getGameIdOverride
+          : null,
       isDesktop =
         typeof options.isDesktop === "function" ? options.isDesktop : () => true,
       server = options.server || null,
@@ -3596,7 +3640,10 @@
     }
     function refreshState() {
       const projects = getProjects() || [];
-      const entries = resolveProjectResources(projects);
+      const entries = resolveProjectResources(
+        projects,
+        getGameIdOverride ? { gameIdFor: getGameIdOverride } : undefined,
+      );
       const present = new Set();
       for (let i = 0; i < projects.length; i++) present.add(keyOf(projects[i], i));
       for (const key of [...runtimes.keys()]) {
@@ -4094,6 +4141,7 @@
     writeLivePackEx,
     writeLivePackBatchEx,
     resolveProjectResource,
+    normalizeLiveGameId,
     resolveProjectResources,
     createSyncRuntime,
     applySyncEvent,
@@ -4387,22 +4435,32 @@
   }
   let configPanel,
     configMode = "ik",
+    panelTab = null,
+    panelTabShell = null,
     editor = null,
     picking = null,
     drag = null;
+  const stashedTabBodies = new Map();
   const modes = [],
     configDisposers = [],
     syncConfigs = new WeakMap();
   const LIVE_PORT_STORAGE_KEY = "lattice_live:port";
   let liveSession = null,
     liveServer = null,
+    liveSyncVue = null,
+    liveClientDialog = null,
     livePanelParts = null,
     livePanelTimer = null,
-    livePanelPainting = false,
     livePanelScheduled = false,
     liveTempPort = null,
+    livePortDraft = null,
     livePortMessage = null,
     liveBatchMessage = null;
+  // Per-project "游戏内id" edits, validation errors and in-progress drafts are
+  // runtime-only (never persisted) and reset when the project closes.
+  const liveGameIdOverrides = new Map(),
+    liveGameIdErrors = new Map(),
+    liveGameIdDrafts = new Map();
   let panelState = { values: {}, fields: {}, bones: [] },
     selectionKey = "";
   const inConfigMode = () =>
@@ -4477,10 +4535,12 @@
     try {
       fn();
     } catch (error) {
-      if (configPanel)
-        configPanel.node.querySelector(".kasuga-status").textContent =
-          error.message;
-      else report(error);
+      const status = configPanel?.node?.querySelector?.(".kasuga-status");
+      if (status) status.textContent = error.message;
+      else if (configPanel && livePanelParts) {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+      } else report(error);
     }
   }
   function currentField(bone, key, fallback) {
@@ -6667,29 +6727,192 @@
     );
     return row;
   }
+  function configContextKey() {
+    if (!Project) return "";
+    return (
+      Project.uuid +
+      ":" +
+      configMode +
+      ":" +
+      selectedBones()
+        .map((b) => b.uuid)
+        .join()
+    );
+  }
+  function defaultPanelTab() {
+    // Plain edit mode is the default workspace; show the sync settings content
+    // there by default instead of an empty IK configuration list.
+    return typeof Modes !== "undefined" && Modes.edit ? "sync" : configMode;
+  }
+  function panelShellReady() {
+    return !!(
+      panelTabShell &&
+      configPanel &&
+      panelTabShell.root === configPanel.node &&
+      configPanel.node.contains(panelTabShell.tabs)
+    );
+  }
+  function clearStashedTabBodies() {
+    if (!stashedTabBodies.size) return;
+    stashedTabBodies.clear();
+    destroyLibIkUI();
+    disposeCoordinateToolbars();
+  }
+  function updatePanelTabButtons() {
+    if (!panelTabShell || !panelTabShell.tabs) return;
+    for (const node of panelTabShell.tabs.children || []) {
+      if (!node || !node.dataset || !node.dataset.tab) continue;
+      const active = node.dataset.tab === panelTab;
+      node.className = "kasuga-tab" + (active ? " is-active" : "");
+      node.setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+  function buildPanelTabs() {
+    const tabs = element("div", { className: "kasuga-row kasuga-tabs" });
+    tabs.setAttribute("role", "tablist");
+    for (const [label, tab, action] of [
+      ["IK 配置", "ik", "ik-mode"],
+      ["物理配置", "physics", "physics-mode"],
+      ["同步设置", "sync", "sync-mode"],
+    ]) {
+      const tabButton = button(label, () => selectPanelTab(tab), tabs, action);
+      tabButton.className = "kasuga-tab" + (panelTab === tab ? " is-active" : "");
+      tabButton.dataset.tab = tab;
+      tabButton.setAttribute("aria-selected", panelTab === tab ? "true" : "false");
+      tabButton.setAttribute("role", "tab");
+    }
+    return tabs;
+  }
+  function mountSyncTabContent() {
+    if (!panelTabShell) return;
+    destroyLiveSyncPanel();
+    panelTabShell.bodyHost.replaceChildren();
+    const bodyNode = element("div", { className: "kasuga-tab-panel" });
+    bodyNode.dataset.tab = "sync";
+    panelTabShell.bodyHost.append(bodyNode);
+    panelTabShell.bodyNode = bodyNode;
+    appendLiveSyncPanel(bodyNode);
+  }
+  function switchToSyncTab() {
+    if (!configPanel || !Project || panelTab === "sync") return;
+    if (!panelShellReady() || !panelTabShell.bodyHost || !panelTabShell.bodyNode) {
+      panelTab = "sync";
+      refreshConfig(true);
+      return;
+    }
+    if (panelTab === "ik" || panelTab === "physics") {
+      const previousBody = panelTabShell.bodyNode;
+      stashedTabBodies.set(panelTab, {
+        node: previousBody,
+        contextKey: configContextKey(),
+      });
+      panelTabShell.bodyHost.replaceChildren();
+      if (previousBody && typeof previousBody.remove === "function")
+        previousBody.remove();
+    } else panelTabShell.bodyHost.replaceChildren();
+    panelTab = "sync";
+    mountSyncTabContent();
+    updatePanelTabButtons();
+    updateIkArrows();
+  }
+  function switchToConfigTab(tab) {
+    if (!configPanel || !Project || panelTab === tab) return;
+    if (panelTab === "sync") {
+      destroyLiveSyncPanel();
+      if (panelTabShell && panelTabShell.bodyHost) {
+        panelTabShell.bodyHost.replaceChildren();
+        panelTabShell.bodyNode = null;
+      }
+    }
+    if (configMode === tab) {
+      const stashed = stashedTabBodies.get(tab);
+      if (stashed && stashed.contextKey === configContextKey() && panelTabShell) {
+        stashedTabBodies.delete(tab);
+        panelTab = tab;
+        panelTabShell.bodyHost.replaceChildren();
+        panelTabShell.bodyHost.append(stashed.node);
+        panelTabShell.bodyNode = stashed.node;
+        updatePanelTabButtons();
+        if (tab === "ik") syncLibIkPreviewRow();
+        updateIkArrows();
+        return;
+      }
+      if (stashed) stashedTabBodies.delete(tab);
+      panelTab = tab;
+      refreshConfig(true);
+      return;
+    }
+    panelTab = tab;
+    enterConfigMode(tab);
+  }
+  function selectPanelTab(tab) {
+    if (tab === "sync") switchToSyncTab();
+    else switchToConfigTab(tab);
+  }
   function refreshConfig(force = false) {
     ikTargetMarkersSuppressed = false;
-    if (!configPanel || !Project) { clearIkArrows(); return; }
+    if (!configPanel || !Project) {
+      if (!Project && stashedTabBodies.size) clearStashedTabBodies();
+      clearIkArrows();
+      return;
+    }
     const bones = selectedBones(),
       key =
         Project.uuid + ":" + configMode + ":" + bones.map((b) => b.uuid).join();
-    if (!force && key === selectionKey) { updateIkArrows(); return; }
+    if (panelTab === "sync" && panelShellReady()) {
+      if (selectionKey !== key) {
+        clearStashedTabBodies();
+        panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
+        selectionKey = key;
+      }
+      if (
+        !panelTabShell.bodyHost ||
+        !panelTabShell.bodyNode ||
+        panelTabShell.bodyNode.dataset.tab !== "sync" ||
+        !livePanelIsConnected()
+      ) {
+        mountSyncTabContent();
+        updatePanelTabButtons();
+      } else paintLivePanel();
+      updatePanelTabButtons();
+      updateIkArrows();
+      return;
+    }
+    if (!force && key === selectionKey && panelTab !== "sync") {
+      updateIkArrows();
+      return;
+    }
     selectionKey = key;
+    if (!panelTab) panelTab = defaultPanelTab();
     panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
-    const root = configPanel.node;
+    const panelNode = configPanel.node;
     disposeCoordinateToolbars();
     destroyLibIkUI();
-    root.replaceChildren();
-    const previewRow = createLibIkPreviewRow();
-    root.append(previewRow);
-    syncLibIkPreviewRow();
-    const tabs = element("div", { className: "kasuga-row" });
-    button("IK 配置", () => enterConfigMode("ik"), tabs, "ik-mode");
-    button("物理配置", () => enterConfigMode("physics"), tabs, "physics-mode");
-    root.append(tabs);
-    if (configMode === "ik") {
+    destroyLiveSyncPanel();
+    stashedTabBodies.clear();
+    panelNode.replaceChildren();
+    const tabs = buildPanelTabs();
+    panelNode.append(tabs);
+    const bodyHost = element("div", { className: "kasuga-tab-body" });
+    bodyHost.setAttribute("role", "tabpanel");
+    const bodyNode = element("div", { className: "kasuga-tab-panel" });
+    bodyNode.dataset.tab = panelTab;
+    bodyHost.append(bodyNode);
+    panelNode.append(bodyHost);
+    panelTabShell = { root: panelNode, tabs, bodyHost, bodyNode };
+    const root = bodyNode;
+    if (panelTab === "sync") {
+      mountSyncTabContent();
+      updatePanelTabButtons();
+      rebuildEditor();
+      updateIkArrows();
+      return;
+    }
+    if (panelTab === "ik") {
+      const previewRow = createLibIkPreviewRow();
+      root.append(previewRow);
+      syncLibIkPreviewRow();
       renderLibIk(root);
-      appendLiveSyncPanel(root);
       rebuildEditor();
       updateIkArrows();
       return;
@@ -6847,7 +7070,6 @@
     button("放弃修改", () => refreshConfig(true), apply, "reset");
     root.append(apply);
     updatePending();
-    appendLiveSyncPanel(root);
     rebuildEditor();
     updateIkArrows();
   }
@@ -6931,7 +7153,16 @@
     updateSelection();
   }
   function enterConfigMode(mode) {
+    if (panelTab === "sync" && configMode === mode && stashedTabBodies.has(mode)) {
+      if (configPanel) {
+        configPanel.folded = false;
+        configPanel.update?.();
+      }
+      switchToConfigTab(mode);
+      return;
+    }
     configMode = mode;
+    panelTab = mode;
     if (mode === "ik") focusBones = false;
     handleMode = "translate";
     Modes.options[`kasuga_${mode}_mode`].select();
@@ -7410,6 +7641,7 @@
       liveSession = createLiveSyncSession({
         server: liveServer,
         getProjects: getOpenProjects,
+        getGameIdOverride: (project) => liveGameIdOverrides.get(project) || "",
         isDesktop: isDesktopHost,
         getFs: () => safeNodeRequire("fs"),
         getPath: () => safeNodeRequire("path"),
@@ -7459,7 +7691,35 @@
     }
     ensureLiveSession();
   }
+  function destroyLiveSyncPanel() {
+    if (liveClientDialog) {
+      try {
+        liveClientDialog.hide();
+      } catch {}
+      liveClientDialog = null;
+    }
+    if (liveSyncVue) {
+      try {
+        liveSyncVue.$destroy();
+      } catch {}
+      liveSyncVue = null;
+    }
+    if (livePanelParts?.details?.remove) {
+      try {
+        livePanelParts.details.remove();
+      } catch {}
+    }
+    livePanelParts = null;
+  }
+  function livePanelIsConnected() {
+    return !!(
+      livePanelParts &&
+      livePanelParts.details &&
+      livePanelParts.details.isConnected !== false
+    );
+  }
   function stopLiveSyncService() {
+    destroyLiveSyncPanel();
     if (livePanelTimer) {
       clearInterval(livePanelTimer);
       livePanelTimer = null;
@@ -7477,10 +7737,16 @@
       } catch {}
       liveSession = null;
     }
-    livePanelParts = null;
+    panelTabShell = null;
+    stashedTabBodies.clear();
+    panelTab = null;
     liveTempPort = null;
+    livePortDraft = null;
     livePortMessage = null;
     liveBatchMessage = null;
+    liveGameIdOverrides.clear();
+    liveGameIdErrors.clear();
+    liveGameIdDrafts.clear();
   }
   function requestLivePanelPaint() {
     if (livePanelScheduled) return;
@@ -7580,6 +7846,7 @@
       onConfirm(result) {
         const dialog = this;
         Promise.resolve(applyLivePort(result.port, true)).then(() => {
+          livePortDraft = null;
           try {
             dialog.hide();
           } catch {}
@@ -7587,6 +7854,34 @@
         });
       },
     }).show();
+  }
+  function restartLiveSyncService() {
+    const raw =
+      livePortDraft != null ? livePortDraft : String(readStoredLivePort());
+    return Promise.resolve(applyLivePort(raw, false))
+      .then((result) => {
+        if (result && result.ok) livePortDraft = null;
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
+  }
+  function restoreLivePort() {
+    livePortDraft = null;
+    return Promise.resolve(applyLivePort(readStoredLivePort(), false))
+      .then((result) => {
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
   }
   function manualSyncProject(project) {
     const session = ensureLiveSession();
@@ -7600,386 +7895,846 @@
     requestLivePanelPaint();
     return result;
   }
-  function appendLiveSyncPanel(root) {
-    if (!configPanel || !root) return;
-    const details = element("details", { className: "kasuga-live-sync" });
-    details.dataset.section = "live-sync";
-    details.append(element("summary", {}, "保存后同步到游戏"));
-    const service = element("div", { className: "kasuga-live-service" });
-    const statusLine = element("p", { className: "kasuga-live-status" });
-    statusLine.dataset.action = "live-service-status";
-    const commandLine = element("p", { className: "kasuga-live-command" });
-    commandLine.append(document.createTextNode("游戏内执行："));
-    const commandCode = element("code", { className: "kasuga-live-command-code" });
-    commandCode.dataset.action = "live-command";
-    const copyButton = element("button", { type: "button" }, "复制命令");
-    copyButton.dataset.action = "copy-live-command";
-    copyButton.onclick = () => panelGuard(() => copyLiveText(livePanelParts.command));
-    commandLine.append(commandCode, document.createTextNode(" "), copyButton);
-    const portRow = element("div", { className: "kasuga-row kasuga-live-port-row" });
-    const portInput = element("input", {
-      type: "number",
-      min: "1024",
-      max: "65535",
-      step: "1",
-    });
-    portInput.dataset.action = "live-port-input";
-    portInput.setAttribute("aria-label", "本机同步端口");
-    const applyButton = element("button", { type: "button" }, "应用端口");
-    applyButton.dataset.action = "apply-live-port";
-    applyButton.onclick = () =>
-      panelGuard(() => {
-        Promise.resolve(applyLivePort(portInput.value, false)).catch((error) => {
-          livePortMessage = String((error && error.message) || error);
-          paintLivePanel();
-        });
-      });
-    const tempButton = element("button", { type: "button" }, "本窗口临时端口…");
-    tempButton.dataset.action = "temp-live-port";
-    tempButton.onclick = () => panelGuard(() => promptTemporaryPort());
-    const restoreButton = element("button", { type: "button" }, "恢复全局端口");
-    restoreButton.dataset.action = "restore-live-port";
-    restoreButton.onclick = () =>
-      panelGuard(() => {
-        Promise.resolve(applyLivePort(readStoredLivePort(), false)).catch(
-          (error) => {
-            livePortMessage = String((error && error.message) || error);
-            paintLivePanel();
-          },
-        );
-      });
-    portRow.append(portInput, applyButton, tempButton, restoreButton);
-    const messageLine = element("p", { className: "kasuga-hint kasuga-live-message" });
-    service.append(statusLine, commandLine, portRow, messageLine);
-    const connections = element("div", { className: "kasuga-live-connections" });
-    const projects = element("div", { className: "kasuga-live-projects" });
-    details.append(service, connections, projects);
-    const advanced = element("details", { className: "kasuga-live-legacy" });
-    advanced.append(
-      element("summary", {}, "高级：旧手动同步模式（目录 / 资源 ID）"),
-    );
-    const legacyRow = element("div", { className: "kasuga-row" });
-    button("自动同步设置", configureSync, legacyRow, "sync-config");
-    button(
-      "立即同步当前工程（旧模式）",
-      () => {
-        if (!isDesktopHost())
-          throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
-        syncToGame(Project);
-        refreshConfig(true);
-      },
-      legacyRow,
-      "sync-now",
-    );
-    advanced.append(
-      legacyRow,
-      element(
-        "p",
-        { className: "kasuga-hint" },
-        "旧版手动选择资源包目录、资源 ID 与格式的兼容入口；新默认按工程文件名自动连接，不需要在这里填写。",
-      ),
-    );
-    details.append(advanced);
-    root.append(details);
-    livePanelParts = {
-      details,
-      service,
-      statusLine,
-      commandCode,
-      portInput,
-      applyButton,
-      tempButton,
-      restoreButton,
-      messageLine,
-      connections,
-      projects,
-      command: formatLiveStartCommand(readStoredLivePort()),
-    };
-    paintLivePanel();
+  function projectVueKey(item, index) {
+    const key = item && item.key;
+    if (typeof key === "string" || typeof key === "number") return key;
+    return "project-index-" + index;
   }
-  function paintLivePanel() {
-    const parts = livePanelParts;
-    if (!parts || livePanelPainting) return;
-    if (!parts.details || !parts.details.isConnected) return;
-    livePanelPainting = true;
+  function livePanelModel() {
+    const desktop = isDesktopHost();
+    const storedPort = readStoredLivePort();
+    const snapshot = liveServer
+      ? liveServer.getSnapshot()
+      : {
+          listening: false,
+          port: liveTempPort ?? storedPort,
+          error: null,
+          connections: [],
+          activeConnectionId: null,
+        };
+    const error = snapshot.error;
+    const displayPort = liveTempPort ?? storedPort;
+    const commandPort = snapshot.listening ? snapshot.port : displayPort;
+    const command =
+      error && error.command
+        ? error.command
+        : formatLiveStartCommand(commandPort, LIVE_DEFAULT_PORT);
+    const connections = Array.isArray(snapshot.connections)
+      ? snapshot.connections
+      : [];
+    const activeConnection = connections.find((conn) => conn.active) || null;
+    let errorText = "";
+    let hintText = "";
+    if (!desktop) {
+      hintText = "自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）";
+    } else {
+      if (livePortMessage) errorText = livePortMessage;
+      else if (error && error.message) errorText = error.message;
+      if (liveTempPort != null)
+        hintText = `当前使用本窗口临时端口 ${liveTempPort}（不改全局默认 ${storedPort}）；窗口关闭后恢复全局端口`;
+      else if (error && error.suggestion) hintText = error.suggestion;
+    }
+    const session = desktop ? ensureLiveSession() : liveSession;
+    const view = session ? session.getView() : { projects: [] };
+    const allItems = view.projects || [];
+    const currentProject = typeof Project !== "undefined" ? Project : null;
+    let projectItem = currentProject
+      ? allItems.find((item) => item.project === currentProject) || null
+      : null;
+    if (!projectItem && currentProject) {
+      const mapping = resolveProjectResources([currentProject], {
+        gameIdFor: (project) => liveGameIdOverrides.get(project) || "",
+      })[0];
+      projectItem = {
+        key: "project",
+        project: currentProject,
+        mapping,
+        runtime: createSyncRuntime(),
+      };
+    }
+    return {
+      desktop,
+      storedPort,
+      snapshot,
+      error,
+      displayPort,
+      command,
+      activeConnection,
+      clientText: activeConnection
+        ? `已连接客户端（${activeConnection.connectionId}）`
+        : "未连接客户端",
+      clientTitle: activeConnection
+        ? `${activeConnection.label || "Minecraft 客户端"} · pid ${activeConnection.pid}\n${activeConnection.gameDir}\n${activeConnection.packDir}`
+        : "在游戏内执行连接命令后显示",
+      serviceText: snapshot.listening ? "同步服务已启动" : "同步服务未启动",
+      serviceTitle:
+        error && error.message
+          ? error.message
+          : snapshot.listening
+            ? `127.0.0.1:${snapshot.port}`
+            : "本机同步服务未启动",
+      serviceRunning: !!snapshot.listening,
+      errorText,
+      hintText,
+      showTempButton: desktop && !!(error && error.code === "EADDRINUSE"),
+      showRestoreButton: desktop && liveTempPort != null,
+      projects: projectItem ? [projectItem] : [],
+      batchMessage: liveBatchMessage || "",
+    };
+  }
+  function commitLiveGameId(project, value) {
+    const checked = normalizeLiveGameId(value);
+    if (!checked.ok) {
+      liveGameIdErrors.set(project, checked.error);
+      paintLivePanel();
+      return false;
+    }
+    liveGameIdErrors.delete(project);
+    if (checked.id) liveGameIdOverrides.set(project, checked.id);
+    else liveGameIdOverrides.delete(project);
+    liveGameIdDrafts.delete(project);
+    if (liveSession) {
+      try {
+        liveSession.refresh();
+      } catch {}
+    }
+    paintLivePanel();
+    return true;
+  }
+  function verifyLiveProjectCommand(project) {
+    const session = liveSession;
+    if (!session) return "";
     try {
-      const desktop = isDesktopHost();
-      parts.connections.replaceChildren();
-      parts.projects.replaceChildren();
-      if (!desktop) {
-        parts.statusLine.textContent =
-          "自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）。";
-        parts.statusLine.className = "kasuga-live-status";
-        parts.commandCode.textContent = "/lattice_models live start";
-        parts.command = "/lattice_models live start";
-        parts.portInput.disabled = true;
-        parts.applyButton.disabled = true;
-        parts.tempButton.style.display = "none";
-        parts.restoreButton.style.display = "none";
-        parts.messageLine.textContent = "";
-        return;
-      }
-      parts.portInput.disabled = false;
-      parts.applyButton.disabled = false;
-      const session = ensureLiveSession();
-      const view = session.getView();
-      const snapshot = liveServer
-        ? liveServer.getSnapshot()
-        : {
-            listening: false,
-            port: liveTempPort ?? readStoredLivePort(),
-            error: null,
-            connections: [],
-            activeConnectionId: null,
-          };
-      const error = snapshot.error;
-      let statusText;
-      if (error) statusText = error.message;
-      else if (snapshot.listening)
-        statusText = `本机自动同步服务：监听中 127.0.0.1:${snapshot.port}`;
-      else statusText = `本机自动同步服务：正在启动…（端口 ${snapshot.port}）`;
-      parts.statusLine.textContent = statusText;
-      parts.statusLine.className = error
-        ? "kasuga-live-status kasuga-error"
-        : "kasuga-live-status";
-      const displayPort = liveTempPort ?? readStoredLivePort();
-      const commandPort = snapshot.listening ? snapshot.port : displayPort;
-      const command =
-        error && error.command
-          ? error.command
-          : formatLiveStartCommand(commandPort, LIVE_DEFAULT_PORT);
-      parts.command = command;
-      parts.commandCode.textContent = command;
-      if (document.activeElement !== parts.portInput)
-        parts.portInput.value = String(displayPort);
-      parts.tempButton.style.display =
-        error && error.code === "EADDRINUSE" ? "" : "none";
-      parts.restoreButton.style.display = liveTempPort != null ? "" : "none";
-      let message = "";
-      if (livePortMessage) message = livePortMessage;
-      else if (liveTempPort != null)
-        message = `当前使用本窗口临时端口 ${liveTempPort}（不改全局默认 ${readStoredLivePort()}）；窗口关闭后恢复全局端口`;
-      else if (error && error.suggestion) message = error.suggestion;
-      parts.messageLine.textContent = message;
-      // Connections list
-      parts.connections.append(element("h4", {}, "已连接的游戏客户端"));
-      if (!snapshot.connections.length) {
-        parts.connections.append(
-          element(
-            "p",
-            { className: "kasuga-hint" },
-            `暂无客户端连接。请在单人本地世界执行游戏命令 ${command}。`,
-          ),
-        );
-      } else {
-        for (const conn of snapshot.connections) {
-          const row = element("div", {
-            className:
-              "kasuga-live-connection" + (conn.active ? " is-active" : ""),
-          });
-          row.dataset.connectionId = conn.connectionId;
-          row.dataset.action = "connection-row";
-          const title = element("div", { className: "kasuga-live-connection-title" });
-          title.append(
-            element("strong", {}, conn.label || "(未命名客户端)"),
-            document.createTextNode(conn.active ? " · 活动" : " · 非活动"),
+      const item = session
+        .getView()
+        .projects.find((entry) => entry.project === project);
+      return (item && item.mapping && item.mapping.command) || "";
+    } catch {
+      return "";
+    }
+  }
+  function openLiveClientDialog() {
+    if (!isDesktopHost())
+      throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
+    if (liveClientDialog) {
+      try {
+        liveClientDialog.hide();
+      } catch {}
+      liveClientDialog = null;
+    }
+    const snapshot = liveServer
+      ? liveServer.getSnapshot()
+      : {
+          connections: [],
+          port: liveTempPort ?? readStoredLivePort(),
+          error: null,
+        };
+    const displayPort = liveTempPort ?? readStoredLivePort();
+    const command =
+      snapshot.error && snapshot.error.command
+        ? snapshot.error.command
+        : formatLiveStartCommand(
+            snapshot.listening ? snapshot.port : displayPort,
+            LIVE_DEFAULT_PORT,
           );
-          row.append(title);
-          row.append(element("div", { className: "kasuga-hint" }, `gameDir：${conn.gameDir}`));
-          row.append(element("div", { className: "kasuga-hint" }, `packDir：${conn.packDir}`));
-          row.append(
-            element(
-              "div",
-              { className: "kasuga-hint" },
-              `pid ${conn.pid} · 协议 ${conn.protocol} · 最近活动 ${relativeLiveTime(conn.lastSeen)} · ${conn.status}`,
-            ),
-          );
-          const report = conn.report || {};
-          row.append(
-            element(
-              "div",
-              { className: "kasuga-hint" },
-              `游戏状态：${report.mounted ? "已挂载" : "未挂载"} · 已重载 ${report.completedReloads || 0} 次${report.lastError ? " · 错误：" + report.lastError : ""}`,
-            ),
-          );
-          if (conn.latticeVersion)
-            row.append(
-              element("div", { className: "kasuga-hint" }, `Lattice ${conn.latticeVersion}`),
-            );
-          if (!conn.active) {
-            const activeRow = element("div", { className: "kasuga-row" });
-            const activeButton = element("button", { type: "button" }, "设为活动");
-            activeButton.dataset.action = "set-active-connection";
-            activeButton.onclick = () =>
-              panelGuard(() => {
-                const result = liveServer
-                  ? liveServer.setActive(conn.connectionId)
-                  : { ok: false, message: "本机同步服务未启动" };
-                if (!result.ok)
-                  liveBatchMessage = result.message || "无法切换活动客户端";
-                else liveBatchMessage = null;
-                paintLivePanel();
-              });
-            activeRow.append(activeButton);
-            row.append(activeRow);
-          }
-          parts.connections.append(row);
-        }
-      }
-      // Projects section
-      parts.projects.append(element("h4", {}, "工程同步"));
-      const activeConn = snapshot.connections.find((conn) => conn.active) || null;
-      const targetText = !snapshot.connections.length
-        ? "当前写入目标：未连接游戏客户端"
-        : activeConn
-          ? `当前写入目标：${activeConn.label || "(未命名客户端)"}（${activeConn.packDir}）`
-          : "当前写入目标：未选择活动客户端（请在连接列表点击“设为活动”）";
-      const targetLine = element("p", { className: "kasuga-live-target" }, targetText);
-      targetLine.dataset.action = "live-write-target";
-      parts.projects.append(targetLine);
-      const projectTools = element("div", { className: "kasuga-row" });
-      const batchButton = element("button", { type: "button" }, "同步全部已启用工程");
-      batchButton.dataset.action = "batch-sync";
-      batchButton.onclick = () =>
-        panelGuard(() => {
-          const result = session.batchSync();
-          liveBatchMessage = result.error
-            ? result.error
-            : result.message ||
-              (result.ok
-                ? "已同步全部已启用工程"
-                : "部分工程同步失败，请查看各行提示");
-          if (result.ok && result.results.length) {
-            try {
-              Blockbench.showQuickMessage("已同步全部已启用工程");
-            } catch {}
-          }
-          paintLivePanel();
+    const connections = Array.isArray(snapshot.connections)
+      ? snapshot.connections
+      : [];
+    const wrap = element("div", { className: "kasuga-live-client-dialog" });
+    if (!connections.length) {
+      wrap.append(
+        element(
+          "p",
+          { className: "kasuga-hint" },
+          `暂无客户端连接。请在单人本地世界执行游戏命令 ${command}。`,
+        ),
+      );
+    } else {
+      for (const conn of connections) {
+        const row = element("div", {
+          className:
+            "kasuga-live-connection" + (conn.active ? " is-active" : ""),
         });
-      projectTools.append(batchButton);
-      parts.projects.append(projectTools);
-      if (liveBatchMessage)
-        parts.projects.append(
+        row.dataset.connectionId = conn.connectionId;
+        row.dataset.action = "connection-row";
+        const title = element("div", { className: "kasuga-live-connection-title" });
+        title.append(
+          element("strong", {}, conn.label || "(未命名客户端)"),
+          document.createTextNode(conn.active ? " · 当前活动" : " · 非活动"),
+        );
+        row.append(title);
+        row.append(
           element(
-            "p",
-            { className: "kasuga-hint kasuga-live-batch-message" },
-            liveBatchMessage,
+            "div",
+            { className: "kasuga-hint" },
+            `客户端 id：${conn.connectionId}`,
           ),
         );
-      if (!view.projects.length)
-        parts.projects.append(
-          element("p", { className: "kasuga-hint" }, "当前窗口没有打开的工程。"),
-        );
-      for (const item of view.projects) {
-        const project = item.project,
-          mapping = item.mapping,
-          runtime = item.runtime;
-        const row = element("div", { className: "kasuga-live-project" });
-        row.dataset.projectUuid =
-          (project && project.uuid != null && project.uuid) || "";
-        row.dataset.savePath = (project && project.save_path) || "";
-        const displayName =
-          (project &&
-            (typeof project.getDisplayName === "function"
-              ? project.getDisplayName(false)
-              : project.name)) ||
-          "未命名工程";
-        const savePath = (project && project.save_path) || "";
-        const parent = savePath ? liveDirname(savePath) : "";
         row.append(
-          element("div", { className: "kasuga-live-project-title" }, displayName),
+          element("div", { className: "kasuga-hint" }, `gameDir：${conn.gameDir}`),
+        );
+        row.append(
+          element("div", { className: "kasuga-hint" }, `packDir：${conn.packDir}`),
         );
         row.append(
           element(
             "div",
-            {
-              className: "kasuga-hint",
-              title: savePath,
-            },
-            savePath
-              ? `保存路径：${parent || "/"} / ${liveBasename(savePath)}`
-              : "保存路径：（尚未保存）",
+            { className: "kasuga-hint" },
+            `pid ${conn.pid} · 协议 ${conn.protocol} · 最近活动 ${relativeLiveTime(conn.lastSeen)} · ${conn.status}`,
           ),
         );
-        if (mapping.ok && mapping.slug && !mapping.conflict) {
+        const report = conn.report || {};
+        row.append(
+          element(
+            "div",
+            { className: "kasuga-hint" },
+            `游戏状态：${report.mounted ? "已挂载" : "未挂载"} · 已重载 ${report.completedReloads || 0} 次${report.lastError ? " · 错误：" + report.lastError : ""}`,
+          ),
+        );
+        if (conn.latticeVersion)
           row.append(
             element(
               "div",
               { className: "kasuga-hint" },
-              `映射资源：${mapping.resource}`,
+              `Lattice ${conn.latticeVersion}`,
             ),
           );
-          row.append(
-            element("div", { className: "kasuga-hint" }, `预览命令：${mapping.command}`),
-          );
-        } else if (mapping.slug) {
-          row.append(
-            element(
-              "div",
-              { className: "kasuga-hint" },
-              `映射资源：${mapping.resource || mapping.slug}（冲突）`,
-            ),
-          );
+        if (!conn.active) {
+          const controls = element("div", { className: "kasuga-row" });
+          const activeButton = element("button", { type: "button" }, "设为活动");
+          activeButton.dataset.action = "set-active-connection";
+          activeButton.onclick = () =>
+            panelGuard(() => {
+              const result = liveServer
+                ? liveServer.setActive(conn.connectionId)
+                : { ok: false, message: "本机同步服务未启动" };
+              if (!result.ok)
+                liveBatchMessage = result.message || "无法切换活动客户端";
+              else liveBatchMessage = null;
+              paintLivePanel();
+              if (result.ok && dialog) {
+                try {
+                  dialog.hide();
+                } catch {}
+                liveClientDialog = null;
+              }
+            });
+          controls.append(activeButton);
+          row.append(controls);
         }
-        if (mapping.warning)
-          row.append(
-            element("div", { className: "kasuga-hint" }, mapping.warning),
-          );
-        if (mapping.error)
-          row.append(
-            element(
-              "div",
-              { className: "kasuga-error kasuga-live-project-error" },
-              mapping.error,
-            ),
-          );
-        if (runtime.error && runtime.error !== mapping.error)
-          row.append(
-            element(
-              "div",
-              { className: "kasuga-error kasuga-live-project-error" },
-              runtime.error,
-            ),
-          );
-        const controls = element("div", { className: "kasuga-row" });
-        const syncButton = element(
-          "button",
-          { type: "button" },
-          runtime.busy ? "同步中…" : "立即同步",
-        );
-        syncButton.dataset.action = "sync-project";
-        syncButton.disabled = !!runtime.busy;
-        syncButton.onclick = () =>
-          panelGuard(() => {
-            manualSyncProject(project);
-            paintLivePanel();
-          });
-        const autoLabel = element("label", { className: "kasuga-live-auto" });
-        const autoInput = element("input", {
-          type: "checkbox",
-          checked: !!runtime.auto,
-        });
-        autoInput.dataset.action = "toggle-auto-sync";
-        autoInput.onchange = () =>
-          panelGuard(() => {
-            session.setAuto(project, autoInput.checked);
-            paintLivePanel();
-          });
-        autoLabel.append(autoInput, document.createTextNode(" 开启自动同步"));
-        controls.append(syncButton, autoLabel);
-        row.append(controls);
-        const status = element(
-          "div",
-          { className: "kasuga-live-project-status" },
-          runtime.status,
-        );
-        status.dataset.action = "project-status";
-        row.append(status);
-        parts.projects.append(row);
+        wrap.append(row);
       }
-    } finally {
-      livePanelPainting = false;
     }
+    const dialog = new Dialog({
+      id: "kasuga_live_clients",
+      title: "选择客户端",
+      width: 560,
+      singleButton: true,
+      lines: [wrap],
+      onClose() {
+        if (liveClientDialog === dialog) liveClientDialog = null;
+      },
+    });
+    liveClientDialog = dialog;
+    dialog.show();
+    return dialog;
+  }
+  function appendLiveSyncPanel(root) {
+    if (!configPanel || !root) return;
+    destroyLiveSyncPanel();
+    const container = element("div", { className: "kasuga-live-sync-host" });
+    root.append(container);
+    liveSyncVue = new Vue({
+      data: () => ({ revision: 0 }),
+      render(h) {
+        void this.revision;
+        const model = livePanelModel();
+        const statusText = (text, dotClass, title, attrs = {}, textClass = "") => {
+          const lineAttrs = title ? { title } : {};
+          return h(
+            "div",
+            { class: "kasuga-live-statusline", attrs: lineAttrs },
+            [
+              h("span", {
+                class: "kasuga-live-dot" + (dotClass ? " " + dotClass : ""),
+                attrs: { "aria-hidden": "true" },
+              }),
+              h(
+                "span",
+                {
+                  class:
+                    "kasuga-live-status-text" + (textClass ? " " + textClass : ""),
+                  attrs,
+                },
+                text,
+              ),
+            ],
+          );
+        };
+        const serviceMessages = [];
+        if (model.errorText)
+          serviceMessages.push(
+            h(
+              "p",
+              {
+                class: "kasuga-error kasuga-live-message",
+                attrs: { "data-action": "live-service-message", role: "status" },
+              },
+              model.errorText,
+            ),
+          );
+        if (model.hintText)
+          serviceMessages.push(
+            h(
+              "p",
+              {
+                class: "kasuga-hint kasuga-live-message",
+                attrs: { "data-action": "live-service-hint" },
+              },
+              model.hintText,
+            ),
+          );
+        const tempActions =
+          model.showTempButton || model.showRestoreButton
+            ? h("div", { class: "kasuga-row kasuga-live-temp-actions" }, [
+                ...(model.showTempButton
+                  ? [
+                      h(
+                        "button",
+                        {
+                          class: "kasuga-live-button",
+                          attrs: {
+                            type: "button",
+                            "data-action": "temp-live-port",
+                          },
+                          on: {
+                            click: () => panelGuard(() => promptTemporaryPort()),
+                          },
+                        },
+                        "本窗口临时端口…",
+                      ),
+                    ]
+                  : []),
+                ...(model.showRestoreButton
+                  ? [
+                      h(
+                        "button",
+                        {
+                          class: "kasuga-live-button",
+                          attrs: {
+                            type: "button",
+                            "data-action": "restore-live-port",
+                          },
+                          on: {
+                            click: () =>
+                              panelGuard(() => {
+                                restoreLivePort();
+                              }),
+                          },
+                        },
+                        "恢复全局端口",
+                      ),
+                    ]
+                  : []),
+              ])
+            : null;
+        const serviceBlock = h("div", { class: "kasuga-live-service" }, [
+          statusText(
+            model.clientText,
+            model.activeConnection ? "is-on" : "",
+            model.clientTitle,
+            { "data-action": "live-client-status" },
+          ),
+          statusText(
+            model.serviceText,
+            model.error ? "is-error" : model.serviceRunning ? "is-on" : "",
+            model.serviceTitle,
+            { "data-action": "live-service-status" },
+          ),
+          h(
+            "div",
+            {
+              class:
+                "kasuga-field kasuga-live-port-field" +
+                (model.desktop ? "" : " is-disabled"),
+            },
+            [
+              h(
+                "label",
+                { class: "kasuga-label", attrs: { for: "kasuga-live-port" } },
+                "端口号",
+              ),
+              model.desktop
+                ? h("numeric-input", {
+                    props: {
+                      value:
+                        livePortDraft != null && livePortDraft !== ""
+                          ? Number(livePortDraft)
+                          : Number(model.displayPort),
+                      min: -Infinity,
+                      max: Infinity,
+                      step: 1,
+                    },
+                    attrs: {
+                      "data-action": "live-port-input",
+                      "data-input-id": "kasuga-live-port",
+                      "data-input-label": "端口号",
+                    },
+                    on: {
+                      input: (value) => {
+                        livePortDraft = value == null ? "" : String(value);
+                      },
+                    },
+                    nativeOn: {
+                      keydown: (event) => {
+                        if (
+                          event &&
+                          (event.key === "Enter" || event.keyCode === 13)
+                        ) {
+                          event.preventDefault?.();
+                          panelGuard(() => {
+                            restartLiveSyncService();
+                          });
+                        }
+                      },
+                    },
+                  })
+                : h("input", {
+                    class:
+                      "dark_bordered focusable_input kasuga-live-port-input",
+                    attrs: {
+                      id: "kasuga-live-port",
+                      type: "number",
+                      min: "1024",
+                      max: "65535",
+                      step: "1",
+                      "data-action": "live-port-input",
+                      "aria-label": "本机同步端口",
+                      placeholder: String(LIVE_DEFAULT_PORT),
+                      disabled: true,
+                    },
+                    domProps: {
+                      value:
+                        livePortDraft != null
+                          ? livePortDraft
+                          : String(model.displayPort),
+                      disabled: true,
+                    },
+                  }),
+            ],
+          ),
+          h("div", { class: "kasuga-row kasuga-live-service-actions" }, [
+            h(
+              "button",
+              {
+                class: "kasuga-live-button",
+                attrs: { type: "button", "data-action": "restart-live-service" },
+                domProps: { disabled: !model.desktop },
+                on: {
+                  click: () =>
+                    panelGuard(() => {
+                      restartLiveSyncService();
+                    }),
+                },
+              },
+              "重启同步服务",
+            ),
+            h(
+              "button",
+              {
+                class: "kasuga-live-button",
+                attrs: { type: "button", "data-action": "choose-client" },
+                domProps: { disabled: !model.desktop },
+                on: {
+                  click: () =>
+                    panelGuard(() => {
+                      openLiveClientDialog();
+                    }),
+                },
+              },
+              "选择客户端",
+            ),
+          ]),
+          ...(tempActions ? [tempActions] : []),
+          ...serviceMessages,
+        ]);
+        const projectNodes = [];
+        if (model.desktop) {
+          if (!model.projects.length)
+            projectNodes.push(
+              h("p", { class: "kasuga-hint" }, "当前窗口没有打开的工程。"),
+            );
+          model.projects.forEach((item, index) => {
+            const project = item.project,
+              mapping = item.mapping || {},
+              runtime = item.runtime || {};
+            const key = projectVueKey(item, index);
+            const override = liveGameIdOverrides.get(project) || "";
+            const hasDraft = liveGameIdDrafts.has(project);
+            const gameIdValue = hasDraft
+              ? liveGameIdDrafts.get(project)
+              : override;
+            const gameIdError = liveGameIdErrors.get(project) || "";
+            const displayName =
+              (project &&
+                (typeof project.getDisplayName === "function"
+                  ? project.getDisplayName(false)
+                  : project.name)) ||
+              (project && project.name) ||
+              "未命名工程";
+            const savePath = (project && project.save_path) || "";
+            const command =
+              mapping.ok || mapping.command ? mapping.command || "" : "";
+            const status = runtime.status || LIVE_STATUS.IDLE;
+            const busy = !!runtime.busy;
+            const statusDot = runtime.error
+              ? " is-error"
+              : status === LIVE_STATUS.SYNCED ||
+                  status === LIVE_STATUS.AUTO_SYNCED
+                ? " is-on"
+                : status === LIVE_STATUS.SYNCING ||
+                    status === LIVE_STATUS.AUTO_ARMED
+                  ? " is-busy"
+                  : "";
+            const uid = String((project && project.uuid) || index).replace(
+              /[^a-zA-Z0-9_-]/g,
+              "_",
+            );
+            const gameIdNode = h("input", {
+              class: "dark_bordered focusable_input kasuga-live-gameid-input",
+              attrs: {
+                id: "kasuga-live-gameid-" + uid,
+                type: "text",
+                placeholder: "(默认为项目名称)",
+                spellcheck: "false",
+                autocomplete: "off",
+                "data-action": "game-id",
+                "aria-label": "游戏内 id",
+              },
+              domProps: {
+                value: gameIdValue,
+                disabled: !model.desktop || busy,
+              },
+              on: {
+                input: (event) => {
+                  liveGameIdDrafts.set(
+                    project,
+                    event && event.target ? String(event.target.value) : "",
+                  );
+                },
+                change: (event) => {
+                  const value =
+                    event && event.target
+                      ? String(event.target.value)
+                      : liveGameIdDrafts.get(project) || "";
+                  panelGuard(() => commitLiveGameId(project, value));
+                },
+                keydown: (event) => {
+                  if (
+                    event &&
+                    (event.key === "Enter" || event.keyCode === 13)
+                  ) {
+                    event.preventDefault?.();
+                    event.target?.blur?.();
+                    const value =
+                      event && event.target
+                        ? String(event.target.value)
+                        : liveGameIdDrafts.get(project) || "";
+                    panelGuard(() => commitLiveGameId(project, value));
+                  }
+                },
+              },
+            });
+            const projectChildren = [
+              h("div", { class: "kasuga-live-project-title" }, displayName),
+              h(
+                "div",
+                {
+                  class:
+                    "kasuga-live-statusline kasuga-live-project-statusline",
+                },
+                [
+                  h("span", {
+                    class: "kasuga-live-dot" + statusDot,
+                    attrs: { "aria-hidden": "true" },
+                  }),
+                  h(
+                    "span",
+                    {
+                      class:
+                        "kasuga-live-status-text kasuga-live-project-status",
+                      attrs: { "data-action": "project-status" },
+                    },
+                    status,
+                  ),
+                ],
+              ),
+              h(
+                "div",
+                {
+                  class:
+                    "kasuga-field kasuga-live-gameid-field" +
+                    (model.desktop && !busy ? "" : " is-disabled"),
+                },
+                [
+                  h(
+                    "label",
+                    {
+                      class: "kasuga-label",
+                      attrs: { for: "kasuga-live-gameid-" + uid },
+                    },
+                    "游戏内id",
+                  ),
+                  gameIdNode,
+                ],
+              ),
+              ...(gameIdError
+                ? [
+                    h(
+                      "p",
+                      {
+                        class: "kasuga-error kasuga-live-gameid-error",
+                        attrs: { "data-action": "game-id-error" },
+                      },
+                      gameIdError,
+                    ),
+                  ]
+                : []),
+              h(
+                "div",
+                { class: "kasuga-field kasuga-live-preview-field" },
+                [
+                  h(
+                    "label",
+                    {
+                      class: "kasuga-label",
+                      attrs: { for: "kasuga-live-command-" + uid },
+                    },
+                    "预览命令",
+                  ),
+                  h("div", { class: "kasuga-live-command-wrap" }, [
+                    h("input", {
+                      class:
+                        "dark_bordered focusable_input kasuga-live-command-input",
+                      attrs: {
+                        id: "kasuga-live-command-" + uid,
+                        type: "text",
+                        "data-action": "preview-command",
+                        placeholder: "/lattice_preview place …",
+                        "aria-label": "预览命令",
+                      },
+                      domProps: { value: command, readOnly: true },
+                    }),
+                    h(
+                      "button",
+                      {
+                        class: "kasuga-live-copy-button",
+                        attrs: {
+                          type: "button",
+                          title: "复制预览命令",
+                          "aria-label": "复制预览命令",
+                          "data-action": "copy-preview-command",
+                        },
+                        domProps: { disabled: !command },
+                        on: {
+                          click: () =>
+                            panelGuard(() =>
+                              copyLiveText(
+                                verifyLiveProjectCommand(project) || command,
+                              ),
+                            ),
+                        },
+                      },
+                      [
+                        h(
+                          "i",
+                          {
+                            class: "material-icons notranslate",
+                            attrs: { "aria-hidden": "true" },
+                          },
+                          "content_copy",
+                        ),
+                      ],
+                    ),
+                  ]),
+                ],
+              ),
+              h("div", { class: "kasuga-row kasuga-live-project-actions" }, [
+                h(
+                  "button",
+                  {
+                    class: "kasuga-live-button",
+                    attrs: { type: "button", "data-action": "sync-project" },
+                    domProps: { disabled: busy || !model.desktop },
+                    on: {
+                      click: () =>
+                        panelGuard(() => {
+                          if (
+                            liveGameIdDrafts.has(project) &&
+                            !commitLiveGameId(
+                              project,
+                              liveGameIdDrafts.get(project) || "",
+                            )
+                          )
+                            return;
+                          manualSyncProject(project);
+                          paintLivePanel();
+                        }),
+                    },
+                  },
+                  busy ? "同步中…" : "立即同步",
+                ),
+                h("label", { class: "kasuga-live-auto" }, [
+                  h("input", {
+                    attrs: {
+                      type: "checkbox",
+                      "data-action": "toggle-auto-sync",
+                      "aria-label": "自动同步（保存项目时触发）",
+                    },
+                    domProps: {
+                      checked: !!runtime.auto,
+                      disabled: !model.desktop,
+                    },
+                    on: {
+                      change: (event) =>
+                        panelGuard(() => {
+                          const box =
+                            event && event.target ? event.target : null;
+                          const checked = box ? !!box.checked : !runtime.auto;
+                          ensureLiveSession().setAuto(project, checked);
+                          liveBatchMessage = null;
+                          paintLivePanel();
+                        }),
+                    },
+                  }),
+                  "自动同步（保存项目时触发）",
+                ]),
+              ]),
+              ...(mapping.warning
+                ? [
+                    h(
+                      "p",
+                      { class: "kasuga-hint kasuga-live-project-hint" },
+                      mapping.warning,
+                    ),
+                  ]
+                : []),
+              ...(mapping.error
+                ? [
+                    h(
+                      "p",
+                      { class: "kasuga-error kasuga-live-project-error" },
+                      mapping.error,
+                    ),
+                  ]
+                : []),
+              ...(runtime.error && runtime.error !== mapping.error
+                ? [
+                    h(
+                      "p",
+                      { class: "kasuga-error kasuga-live-project-error" },
+                      runtime.error,
+                    ),
+                  ]
+                : []),
+            ];
+            projectNodes.push(
+              h(
+                "div",
+                {
+                  key,
+                  class: "kasuga-live-project",
+                  attrs: {
+                    "data-project-uuid":
+                      (project && project.uuid != null && project.uuid) || "",
+                    "data-save-path": savePath,
+                  },
+                },
+                projectChildren,
+              ),
+            );
+          });
+        }
+        const batchNodes = [];
+        if (model.desktop) {
+          if (model.batchMessage)
+            batchNodes.push(
+              h(
+                "p",
+                {
+                  class: "kasuga-hint kasuga-live-batch-message",
+                  attrs: { "data-action": "live-batch-message" },
+                },
+                model.batchMessage,
+              ),
+            );
+        }
+        const legacy = h("details", { class: "kasuga-live-legacy" }, [
+          h("summary", {}, "高级：旧手动同步模式（目录 / 资源 ID）"),
+          h("div", { class: "kasuga-row" }, [
+            h(
+              "button",
+              {
+                attrs: { type: "button", "data-action": "sync-config" },
+                on: { click: () => panelGuard(() => configureSync()) },
+              },
+              "自动同步设置",
+            ),
+            h(
+              "button",
+              {
+                attrs: { type: "button", "data-action": "sync-now" },
+                on: {
+                  click: () =>
+                    panelGuard(() => {
+                      if (!isDesktopHost())
+                        throw Error(
+                          "自动同步需要 Blockbench 桌面版的本地文件权限",
+                        );
+                      syncToGame(Project);
+                      refreshConfig(true);
+                    }),
+                },
+              },
+              "立即同步当前工程（旧模式）",
+            ),
+          ]),
+          h(
+            "p",
+            { class: "kasuga-hint" },
+            "旧版手动选择资源包目录、资源 ID 与格式的兼容入口；新默认按工程文件名自动连接，不需要在这里填写。",
+          ),
+        ]);
+        return h(
+          "section",
+          {
+            class: "kasuga-live-sync",
+            attrs: { "data-section": "live-sync", "aria-label": "同步设置" },
+          },
+          [
+            serviceBlock,
+            h(
+              "div",
+              { class: "kasuga-live-projects-heading" },
+              "项目同步设置",
+            ),
+            ...projectNodes,
+            ...batchNodes,
+            legacy,
+          ],
+        );
+      },
+    });
+    liveSyncVue.$mount(container);
+    livePanelParts = { details: liveSyncVue.$el };
+    paintLivePanel();
+  }
+  function paintLivePanel() {
+    const vue = liveSyncVue;
+    if (!vue) return;
+    try {
+      vue.revision = (vue.revision || 0) + 1;
+    } catch {}
   }
   function configureSync() {
     if (!isApp) throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
@@ -8074,6 +8829,52 @@
       #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
       #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
       #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
+      #panel_kasuga_components .kasuga-tabs {gap:4px;flex-wrap:nowrap;margin:0 0 8px;padding-bottom:4px;border-bottom:1px solid var(--color-border)}
+      #panel_kasuga_components .kasuga-tabs .kasuga-tab {flex:1 1 0;min-width:0;padding:4px 5px;white-space:nowrap;font-size:12px}
+      #panel_kasuga_components .kasuga-tabs .kasuga-tab.is-active {color:var(--color-accent);border-color:var(--color-accent);font-weight:600;background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_kasuga_components .kasuga-tab-body, #panel_kasuga_components .kasuga-tab-panel {min-width:0}
+      #panel_kasuga_components .kasuga-live-sync-host {min-width:0}
+      #panel_kasuga_components .kasuga-live-sync {margin-top:0;border-top:0;padding-top:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_kasuga_components .kasuga-live-service {display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_kasuga_components .kasuga-live-statusline {display:flex;align-items:flex-start;gap:7px;line-height:1.35;min-width:0}
+      #panel_kasuga_components .kasuga-live-dot {box-sizing:border-box;width:10px;height:10px;flex:0 0 10px;margin-top:3px;border-radius:50%;border:1px solid var(--color-border);background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_kasuga_components .kasuga-live-dot.is-on {background:#bfe8b8;border-color:#8dc784}
+      #panel_kasuga_components .kasuga-live-dot.is-busy {background:var(--color-accent);border-color:var(--color-accent);opacity:.65}
+      #panel_kasuga_components .kasuga-live-dot.is-error {background:var(--color-error,#d33);border-color:var(--color-error,#d33)}
+      #panel_kasuga_components .kasuga-live-status-text {font-size:13px;min-width:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_kasuga_components .kasuga-live-project-statusline {margin-top:1px}
+      #panel_kasuga_components .kasuga-live-port-input, #panel_kasuga_components .kasuga-live-gameid-input, #panel_kasuga_components .kasuga-live-command-input {display:block;width:100%;box-sizing:border-box;min-width:0}
+      #panel_kasuga_components .kasuga-live-command-input {padding-right:30px}
+      #panel_kasuga_components .kasuga-live-service-actions, #panel_kasuga_components .kasuga-live-temp-actions {display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 0}
+      #panel_kasuga_components .kasuga-live-button {flex:1 1 0;min-width:0;white-space:normal}
+      #panel_kasuga_components .kasuga-live-button:disabled {opacity:.5}
+      #panel_kasuga_components .kasuga-live-service-actions .kasuga-live-button {flex:1 1 0}
+      #panel_kasuga_components .kasuga-live-message {margin:0;white-space:normal}
+      #panel_kasuga_components .kasuga-live-copy-button {display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;min-width:0;padding:0;flex:none}
+      #panel_kasuga_components .kasuga-live-copy-button i {font-size:18px;line-height:1;margin:0}
+      #panel_kasuga_components .kasuga-live-copy-button:disabled {opacity:.5}
+      #panel_kasuga_components .kasuga-live-copy-button.is-inline {width:28px;height:26px}
+      #panel_kasuga_components .kasuga-live-copy-button.is-inline i {font-size:16px}
+      #panel_kasuga_components .kasuga-live-projects-heading {font-size:12px;font-weight:600;padding-bottom:4px;margin:8px 0 0;border-bottom:1px solid var(--color-border)}
+      #panel_kasuga_components .kasuga-live-project {display:flex;flex-direction:column;gap:4px;padding:8px 0 2px;border-top:1px solid var(--color-border);min-width:0}
+      #panel_kasuga_components .kasuga-live-project-title {font-size:13px;font-weight:600;overflow-wrap:anywhere}
+      #panel_kasuga_components .kasuga-live-command-wrap {position:relative;display:flex;align-items:center;min-width:0}
+      #panel_kasuga_components .kasuga-live-command-wrap .kasuga-live-copy-button {position:absolute;right:3px;top:50%;transform:translateY(-50%)}
+      #panel_kasuga_components .kasuga-live-project-actions {display:flex;gap:10px;align-items:center;flex-wrap:nowrap;margin:4px 0 0}
+      #panel_kasuga_components .kasuga-live-project-actions .kasuga-live-button {flex:0 0 46%}
+      #panel_kasuga_components .kasuga-live-auto {display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;font-size:12px;line-height:1.2;margin:0;cursor:pointer;white-space:normal}
+      #panel_kasuga_components .kasuga-live-auto input {width:auto;min-width:0;flex:none;margin:0}
+      #panel_kasuga_components .kasuga-live-project-status {font-size:13px;font-weight:600}
+      #panel_kasuga_components .kasuga-live-project-hint, #panel_kasuga_components .kasuga-live-project-error, #panel_kasuga_components .kasuga-live-gameid-error {margin:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_kasuga_components .kasuga-live-batch-message {margin:0}
+      #panel_kasuga_components details.kasuga-live-legacy {margin-top:6px}
+      #panel_kasuga_components details.kasuga-live-legacy .kasuga-row button {flex:1 1 0;min-width:0;white-space:normal;height:auto;min-height:32px}
+      #kasuga_live_clients .kasuga-live-client-dialog {max-height:60vh;overflow:auto;min-width:420px}
+      #kasuga_live_clients .kasuga-live-connection {border:1px solid var(--color-border);border-radius:4px;padding:6px;margin:0 0 6px}
+      #kasuga_live_clients .kasuga-live-connection.is-active {border-color:var(--color-accent)}
+      #kasuga_live_clients .kasuga-live-connection-title {font-size:13px;margin-bottom:3px}
+      #kasuga_live_clients .kasuga-hint {font-size:11px;opacity:.72;white-space:normal;overflow-wrap:anywhere;margin:2px 0}
+      #kasuga_live_clients .kasuga-live-connection .kasuga-row {display:flex;gap:6px;margin-top:5px}
       #panel_kasuga_components .kasuga-constant-toggles, #panel_kasuga_components .kasuga-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
       #panel_kasuga_components .kasuga-constant-toggles .kasuga-field, #panel_kasuga_components .kasuga-mask-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
       #panel_kasuga_components .kasuga-constant-toggles input, #panel_kasuga_components .kasuga-mask-toggles input {width:auto;flex:none;margin:0}
@@ -8090,18 +8891,6 @@
       #panel_kasuga_components .kasuga-status {color:var(--color-accent);padding:6px 0;white-space:normal}
       #panel_kasuga_components .kasuga-hint {font-size:11px;opacity:.72;white-space:normal}
       #panel_kasuga_components .kasuga-error {color:var(--color-error, #d33);font-size:11px;white-space:normal}
-      #panel_kasuga_components .kasuga-live-sync h4 {margin:8px 0 4px;font-size:12px}
-      #panel_kasuga_components .kasuga-live-status {font-size:12px;padding:3px 0;white-space:normal}
-      #panel_kasuga_components .kasuga-live-command {font-size:11px;margin:3px 0;white-space:normal}
-      #panel_kasuga_components .kasuga-live-command-code {user-select:all;padding:1px 4px;border:1px solid var(--color-border);border-radius:2px}
-      #panel_kasuga_components .kasuga-live-port-row input {width:90px;flex:none}
-      #panel_kasuga_components .kasuga-live-connection, #panel_kasuga_components .kasuga-live-project {border:1px solid var(--color-border);border-radius:3px;padding:5px;margin:5px 0}
-      #panel_kasuga_components .kasuga-live-connection.is-active {border-color:var(--color-accent)}
-      #panel_kasuga_components .kasuga-live-connection-title, #panel_kasuga_components .kasuga-live-project-title {font-size:12px;margin-bottom:2px}
-      #panel_kasuga_components .kasuga-live-auto {display:inline-flex;align-items:center;gap:3px;font-size:11px;margin:0;cursor:pointer}
-      #panel_kasuga_components .kasuga-live-auto input {width:auto;flex:none;margin:0}
-      #panel_kasuga_components .kasuga-live-project-status {font-size:11px;font-weight:600;margin-top:2px}
-      #panel_kasuga_components .kasuga-live-target {font-size:11px;margin:3px 0;white-space:normal}
       #panel_kasuga_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
       #panel_kasuga_components summary {cursor:pointer;font-size:12px;padding:4px 0}
       #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
@@ -8136,6 +8925,7 @@
           condition: () => !!Project && !Format.image_editor,
           onSelect() {
             configMode = mode;
+            panelTab = mode;
             refreshConfig(true);
           },
           onUnselect() {
@@ -8159,7 +8949,7 @@
       outliner.condition = oldCondition;
     });
     configPanel = new Panel("kasuga_components", {
-      name: "Lattice 骨骼组件",
+      name: "LATTICE",
       icon: "tune",
       condition: () => !!Project && (inConfigMode() || Modes.edit),
       resizable: true,
@@ -8241,10 +9031,15 @@
         endDrag(false);
         disposeEditor();
         selectionKey = "";
-        if (event === "close_project" && payload && payload.project && liveSession) {
-          try {
-            liveSession.closeProject(payload.project);
-          } catch {}
+        if (event === "close_project" && payload && payload.project) {
+          liveGameIdOverrides.delete(payload.project);
+          liveGameIdErrors.delete(payload.project);
+          liveGameIdDrafts.delete(payload.project);
+          if (liveSession) {
+            try {
+              liveSession.closeProject(payload.project);
+            } catch {}
+          }
         }
         requestLivePanelPaint();
       });
@@ -8350,7 +9145,7 @@
     }
     if (livePanelTimer) clearInterval(livePanelTimer);
     livePanelTimer = setInterval(() => {
-      if (livePanelParts && livePanelParts.details && livePanelParts.details.isConnected) {
+      if (livePanelIsConnected()) {
         if (isDesktopHost() && liveSession) {
           try {
             liveSession.refresh();
@@ -9425,6 +10220,9 @@
         },
         get liveServer() {
           return liveServer;
+        },
+        get panelTab() {
+          return panelTab;
         },
       };
     },

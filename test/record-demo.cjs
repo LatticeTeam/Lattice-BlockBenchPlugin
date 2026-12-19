@@ -202,7 +202,7 @@ const steps = [
     });
     await chapter(9, async () => {
       await click(action("preview"));
-      await click(page.locator('#panel_kasuga_components details').filter({ has: page.locator('summary', { hasText: "保存后同步到游戏" }) }).locator('summary'));
+      await click(action("sync-mode"));
       await page.evaluate(() => { document.getElementById("tutorial-subtitle").textContent = "保存工程 → 桌面版设置同步目录与资源 ID → 游戏执行 /lattice_models live start → 开启保存后自动同步。网页版可编辑与预览，自动同步需桌面文件权限。"; });
       const saved = await page.evaluate(() => Codecs.project.compile({ raw: true }));
       assert.ok(saved.lattice.ik?.asset.chains.length === 1);

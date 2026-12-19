@@ -183,6 +183,54 @@ test("project resource mapping normalizes names, reserved names, non-ASCII fallb
   assert.equal(reservedCollision[1].conflict, true);
 });
 
+test("in-game id input normalizes explicit overrides and conflicts on effective ids", () => {
+  assert.deepEqual(core.normalizeLiveGameId("  DFH2_Cab "), {
+    ok: true, id: "dfh2_cab", empty: false, error: null,
+  });
+  assert.equal(core.normalizeLiveGameId("").empty, true);
+  for (const bad of ["bad name", "-lead", "a..b", "preview", "model_proxy", "x".repeat(81)])
+    assert.equal(core.normalizeLiveGameId(bad).ok, false, bad);
+
+  const projectA = makeProject("u-a", "/a/arm.bbmodel");
+  const projectB = makeProject("u-b", "/b/leg.bbmodel");
+  projectA.override = "";
+  projectB.override = "";
+  const projects = [projectA, projectB];
+  const session = core.createLiveSyncSession({
+    getProjects: () => projects,
+    getGameIdOverride: (project) => project.override || "",
+    isDesktop: () => true,
+  });
+  let view = session.getView();
+  assert.equal(view.projects[0].mapping.slug, "arm");
+  assert.equal(view.projects[1].mapping.slug, "leg");
+
+  projectA.override = "My Arm";
+  view = session.getView();
+  // Invalid explicit ids never replace the derived mapping.
+  assert.equal(view.projects[0].mapping.slug, "arm");
+
+  projectA.override = "Custom_Arm";
+  view = session.getView();
+  assert.equal(view.projects[0].mapping.slug, "custom_arm");
+  assert.equal(view.projects[0].mapping.resource, "lattice_live:models/custom_arm.bbmodel");
+  assert.equal(view.projects[0].mapping.command, "/lattice_preview place custom_arm");
+  assert.equal(view.projects[0].mapping.conflict, false);
+
+  projectB.override = "custom_arm";
+  view = session.getView();
+  assert.equal(view.projects[0].mapping.conflict, true);
+  assert.equal(view.projects[1].mapping.conflict, true);
+  assert.equal(view.projects[0].mapping.syncable, false);
+  assert.match(view.projects[0].mapping.error, /冲突/);
+
+  projectB.override = "";
+  view = session.getView();
+  assert.equal(view.projects[0].mapping.conflict, false);
+  assert.equal(view.projects[1].mapping.slug, "leg");
+  session.dispose();
+});
+
 test("sync runtime state machine follows the five fixed statuses", () => {
   const S = core.LIVE_STATUS;
   let runtime = core.createSyncRuntime();
