@@ -1906,10 +1906,10 @@
     validate(result);
     return result;
   }
-  function writeLivePack(fileSystem, pathModule, config, model) {
+  function parseLiveResource(resource) {
     const match =
       /^([a-z0-9_.-]+):(models\/[a-z0-9_./-]+\.(?:bbmodel|json))$/.exec(
-        config.resource || "",
+        resource || "",
       );
     if (
       !match ||
@@ -1918,9 +1918,12 @@
       throw Error(
         "模型资源 ID 必须形如 namespace:models/path/model.bbmodel（小写）",
       );
-    if (!config.directory || !pathModule.isAbsolute(config.directory))
+    return { full: resource, namespace: match[1], resourcePath: match[2] };
+  }
+  function livePackContext(fileSystem, pathModule, directory) {
+    if (!directory || !pathModule.isAbsolute(directory))
       throw Error("请选择预览资源包的绝对路径");
-    const root = pathModule.resolve(config.directory),
+    const root = pathModule.resolve(directory),
       resolve = (relative) => {
         const result = pathModule.resolve(root, relative);
         if (!result.startsWith(root + pathModule.sep))
@@ -1953,9 +1956,12 @@
         if (fileSystem.existsSync(temporary)) fileSystem.unlinkSync(temporary);
       }
     };
-    const metadata = resolve("pack.mcmeta");
+    return { root, resolve, atomicWrite };
+  }
+  function ensureLivePackMetadata(fileSystem, ctx) {
+    const metadata = ctx.resolve("pack.mcmeta");
     if (!fileSystem.existsSync(metadata))
-      atomicWrite(
+      ctx.atomicWrite(
         "pack.mcmeta",
         JSON.stringify(
           {
@@ -1968,31 +1974,128 @@
           2,
         ),
       );
+  }
+  function readLiveProxy(fileSystem, ctx) {
     const proxyPath = "assets/lattice_live/models/model_proxy.json",
-      proxyFile = resolve(proxyPath),
-      proxy = fileSystem.existsSync(proxyFile)
-        ? JSON.parse(fileSystem.readFileSync(proxyFile, "utf8"))
-        : {};
-    const [_, namespace, resourcePath] = match;
-    if (proxy[namespace] && !Array.isArray(proxy[namespace]))
+      proxyFile = ctx.resolve(proxyPath);
+    let proxy = {};
+    if (fileSystem.existsSync(proxyFile)) {
+      proxy = JSON.parse(fileSystem.readFileSync(proxyFile, "utf8"));
+      if (!proxy || typeof proxy !== "object" || Array.isArray(proxy))
+        throw Error("预览包 model_proxy.json 格式不正确");
+    }
+    return { proxyPath, proxy };
+  }
+  function liveProxyResources(proxy) {
+    const resources = [];
+    for (const [namespace, list] of Object.entries(proxy))
+      if (Array.isArray(list))
+        for (const entry of list) resources.push(`${namespace}:${entry}`);
+    return [...new Set(resources)].sort();
+  }
+  function writeLivePackModel(fileSystem, ctx, pathModule, resource, model) {
+    const parsed = parseLiveResource(resource);
+    const { proxyPath, proxy } = readLiveProxy(fileSystem, ctx);
+    if (proxy[parsed.namespace] && !Array.isArray(proxy[parsed.namespace]))
       throw Error("预览包 model_proxy.json 格式不正确");
-    proxy[namespace] ||= [];
-    if (!proxy[namespace].includes(resourcePath))
-      proxy[namespace].push(resourcePath);
-    atomicWrite(
-      `assets/${namespace}/${resourcePath}`,
+    proxy[parsed.namespace] ||= [];
+    if (!proxy[parsed.namespace].includes(parsed.resourcePath))
+      proxy[parsed.namespace].push(parsed.resourcePath);
+    ensureLivePackMetadata(fileSystem, ctx);
+    const file = pathModule.join(
+      ctx.root,
+      "assets",
+      parsed.namespace,
+      parsed.resourcePath,
+    );
+    ctx.atomicWrite(
+      `assets/${parsed.namespace}/${parsed.resourcePath}`,
       typeof model === "string" ? model : JSON.stringify(model, null, 2),
     );
-    atomicWrite(proxyPath, JSON.stringify(proxy, null, 2));
-    atomicWrite(
-      ".lattice-sync.json",
-      JSON.stringify({
-        version: 1,
-        resource: config.resource,
-        generation: `${Date.now()}-${Math.random()}`,
-      }),
+    ctx.atomicWrite(proxyPath, JSON.stringify(proxy, null, 2));
+    return { parsed, proxy, file };
+  }
+  const newLiveGeneration = () => `${Date.now()}-${Math.random()}`;
+  function writeLiveMarker(ctx, resource, generation, resources) {
+    const marker = { version: 1, resource, generation, resources };
+    ctx.atomicWrite(".lattice-sync.json", JSON.stringify(marker));
+    return marker;
+  }
+  function writeLivePackEx(fileSystem, pathModule, config, model, options = {}) {
+    parseLiveResource(config.resource);
+    const ctx = livePackContext(fileSystem, pathModule, config.directory);
+    const written = writeLivePackModel(
+      fileSystem,
+      ctx,
+      pathModule,
+      config.resource,
+      model,
     );
-    return pathModule.join(root, "assets", namespace, resourcePath);
+    const generation = newLiveGeneration(),
+      resources = liveProxyResources(written.proxy);
+    if (options.marker !== false)
+      writeLiveMarker(ctx, config.resource, generation, resources);
+    return {
+      path: written.file,
+      resource: config.resource,
+      generation,
+      resources,
+      manifest: written.proxy,
+    };
+  }
+  function writeLivePack(fileSystem, pathModule, config, model) {
+    return writeLivePackEx(fileSystem, pathModule, config, model).path;
+  }
+  /* Batch writes share one manifest update flow and a single marker at the end. */
+  function writeLivePackBatchEx(fileSystem, pathModule, directory, items, options = {}) {
+    const ctx = livePackContext(fileSystem, pathModule, directory);
+    const results = [], successes = [];
+    for (const item of items) {
+      try {
+        const written = writeLivePackModel(
+          fileSystem,
+          ctx,
+          pathModule,
+          item.resource,
+          item.model,
+        );
+        const result = {
+          ok: true,
+          resource: item.resource,
+          path: written.file,
+          proxy: written.proxy,
+        };
+        results.push(result);
+        successes.push(result);
+      } catch (error) {
+        if (options.continueOnError === false) throw error;
+        results.push({
+          ok: false,
+          resource: item.resource,
+          error: String((error && error.message) || error),
+        });
+      }
+    }
+    let generation = null, marker = null;
+    if (successes.length) {
+      generation = newLiveGeneration();
+      const last = successes[successes.length - 1],
+        resources = liveProxyResources(last.proxy);
+      if (options.marker !== false)
+        marker = writeLiveMarker(ctx, last.resource, generation, resources);
+      else marker = { version: 1, resource: last.resource, generation, resources };
+      for (const success of successes) {
+        success.generation = generation;
+        success.resources = resources;
+      }
+    }
+    return {
+      ok: results.every((result) => result.ok),
+      results,
+      generation,
+      marker,
+      directory: ctx.root,
+    };
   }
   /* CCD positions are immutable input, radians; segment lengths are preserved. */
   function solveCCD(
@@ -2108,10 +2211,1827 @@
     return [[0, -1], [0.55, -1], [0.85, -0.9], [1, -0.65],
       [0.9, -0.4], [0.65, 0], [0.35, 0.45], [0, 1]];
   }
+  /* ------------------------------------------------------------------ *
+   * Live sync: project name mapping, runtime state machine, local HTTP
+   * service and multi-project sync session. Pure Node-friendly code; the
+   * Blockbench UI lives after the Plugin guard further down.
+   * ------------------------------------------------------------------ */
+  const LIVE_DEFAULT_PORT = 48721;
+  const LIVE_STATUS = Object.freeze({
+    IDLE: "未同步",
+    SYNCING: "同步中",
+    SYNCED: "已同步",
+    AUTO_ARMED: "自动同步中",
+    AUTO_SYNCED: "已自动同步",
+  });
+  const LIVE_RESERVED_SLUGS = Object.freeze({
+    preview: "preview_project",
+    model_proxy: "model_proxy_project",
+  });
+  function safeNodeRequire(name) {
+    try {
+      return typeof require === "function" ? require(name) : null;
+    } catch {
+      return null;
+    }
+  }
+  function utf8ByteArray(text) {
+    if (typeof TextEncoder !== "undefined")
+      return Array.from(new TextEncoder().encode(String(text)));
+    const encoded = unescape(encodeURIComponent(String(text)));
+    return Array.from(encoded, (char) => char.charCodeAt(0));
+  }
+  function sha1Hex(text) {
+    const bytes = utf8ByteArray(text);
+    const bitLength = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    const high = Math.floor(bitLength / 0x100000000),
+      low = bitLength >>> 0;
+    bytes.push(
+      (high >>> 24) & 255, (high >>> 16) & 255, (high >>> 8) & 255, high & 255,
+      (low >>> 24) & 255, (low >>> 16) & 255, (low >>> 8) & 255, low & 255,
+    );
+    let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+    const rol = (value, bits) => ((value << bits) | (value >>> (32 - bits))) >>> 0;
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      const w = new Array(80);
+      for (let i = 0; i < 16; i++) {
+        const j = offset + i * 4;
+        w[i] = ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+      }
+      for (let i = 16; i < 80; i++)
+        w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      let a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (let i = 0; i < 80; i++) {
+        let f, k;
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        const temp = (rol(a, 5) + f + e + k + w[i]) >>> 0;
+        e = d; d = c; c = rol(b, 30); b = a; a = temp;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4].map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+  }
+  function liveBasename(value) {
+    const text = String(value || "").replace(/[\\/]+$/, ""),
+      parts = text.split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+  function liveDirname(value) {
+    const text = String(value || "").replace(/[\\/]+$/, ""),
+      index = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+    return index < 0 ? "" : index === 0 ? text[0] : text.slice(0, index);
+  }
+  function normalizeAbsoluteSavePath(savePath, pathModule) {
+    const raw = String(savePath || "");
+    try {
+      if (pathModule && typeof pathModule.resolve === "function")
+        return pathModule.resolve(raw);
+    } catch {}
+    let text = raw.replace(/\\/g, "/");
+    const driveMatch = /^([A-Za-z]):/.exec(text),
+      prefix = driveMatch ? driveMatch[1].toUpperCase() + ":" : "";
+    let rest = driveMatch ? text.slice(2) : text;
+    const out = [];
+    for (const part of rest.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") out.pop();
+      else out.push(part);
+    }
+    return prefix + "/" + out.join("/");
+  }
+  function resolveProjectResource(savePath, options = {}) {
+    const pathModule = options.path || safeNodeRequire("path");
+    if (typeof savePath !== "string" || !savePath.trim())
+      return {
+        ok: false, savePath: "", base: "", stem: "", slug: null,
+        resource: null, command: null, fallback: false, reserved: false,
+        warning: null, error: "工程尚未保存为 .bbmodel 文件",
+      };
+    const absolute = normalizeAbsoluteSavePath(savePath, pathModule),
+      base = liveBasename(absolute);
+    if (!/\.bbmodel$/i.test(base))
+      return {
+        ok: false, savePath: absolute, base, stem: base, slug: null,
+        resource: null, command: null, fallback: false, reserved: false,
+        warning: null,
+        error: "仅支持已保存的 .bbmodel 工程文件；Java/Bedrock 请使用高级手动模式",
+      };
+    const stem = base.replace(/\.bbmodel$/i, ""),
+      normalized = stem.normalize("NFKC").toLowerCase();
+    const direct =
+      /^[a-z0-9][a-z0-9_.-]*$/.test(normalized) && !normalized.includes("..");
+    let slug, fallback = false, reserved = false, warning = null;
+    if (direct) slug = normalized;
+    else {
+      fallback = true;
+      slug = `model_${sha1Hex(absolute).slice(0, 6)}`;
+      warning = `文件名含无法直接用于资源 ID 的字符，已映射为 ${slug}；改成英文/数字文件名可得到更直观的命令名`;
+    }
+    if (Object.prototype.hasOwnProperty.call(LIVE_RESERVED_SLUGS, slug)) {
+      slug = LIVE_RESERVED_SLUGS[slug];
+      reserved = true;
+      if (!warning)
+        warning = `工程名 ${normalized} 是保留名，已映射为 ${slug}`;
+    }
+    return {
+      ok: true, savePath: absolute, base, stem, normalized, slug,
+      resource: `lattice_live:models/${slug}.bbmodel`,
+      command: `/lattice_preview place ${slug}`,
+      fallback, reserved, warning, error: null,
+    };
+  }
+  function resolveProjectResources(projects, options = {}) {
+    const list = Array.isArray(projects) ? projects : [];
+    const entries = list.map((project, index) => {
+      const savePath =
+        project && typeof project.save_path === "string" ? project.save_path : "";
+      const mapping = resolveProjectResource(savePath, options);
+      const displayName =
+        project &&
+        (project.name ||
+          (typeof project.getDisplayName === "function"
+            ? project.getDisplayName(false)
+            : ""));
+      return {
+        index,
+        project,
+        uuid: project && project.uuid != null ? project.uuid : null,
+        name: displayName || "",
+        savePath: mapping.savePath || savePath,
+        ...mapping,
+        conflict: false,
+        conflictWith: [],
+        syncable: !!(mapping.ok && savePath),
+      };
+    });
+    const groups = new Map();
+    for (const entry of entries) {
+      if (!entry.ok || !entry.slug) continue;
+      if (!groups.has(entry.slug)) groups.set(entry.slug, []);
+      groups.get(entry.slug).push(entry);
+    }
+    for (const [slug, group] of groups) {
+      const distinct = [];
+      for (const entry of group) {
+        const identity =
+          entry.uuid != null
+            ? `uuid:${entry.uuid}`
+            : `path:${entry.savePath}:${entry.index}`;
+        if (!distinct.some((item) => item.identity === identity))
+          distinct.push({ identity, entry });
+      }
+      if (distinct.length < 2) continue;
+      const paths = distinct.map(
+        (item) => item.entry.savePath || "(未保存)",
+      );
+      const message = `预览资源名 \`${slug}\` 冲突：\`${paths.join("` 与 `")}\`，请重命名其中一个工程文件`;
+      for (const entry of group) {
+        entry.conflict = true;
+        entry.syncable = false;
+        entry.error = message;
+        entry.conflictWith = distinct
+          .filter((item) => item.entry !== entry)
+          .map((item) => item.entry.savePath || "(未保存)");
+      }
+    }
+    return entries;
+  }
+  function createSyncRuntime() {
+    return {
+      auto: false,
+      enabled: false,
+      status: LIVE_STATUS.IDLE,
+      busy: false,
+      busyKind: null,
+      error: null,
+    };
+  }
+  function applySyncEvent(runtime, event) {
+    const current = runtime || createSyncRuntime(),
+      type = typeof event === "string" ? event : event && event.type,
+      value = event && typeof event === "object" ? event.value : undefined,
+      message =
+        event && typeof event === "object" && event.error
+          ? String(event.error)
+          : "同步失败";
+    const next = { ...current };
+    const autoOn = type === "auto-on" || (type === "auto" && value === true),
+      autoOff = type === "auto-off" || (type === "auto" && value === false);
+    if (autoOn) {
+      next.auto = true;
+      next.enabled = true;
+      if (next.busy) {
+        if (next.busyKind === "auto") next.status = LIVE_STATUS.AUTO_ARMED;
+      } else next.status = LIVE_STATUS.AUTO_ARMED;
+      next.error = null;
+      return next;
+    }
+    if (autoOff) {
+      next.auto = false;
+      next.error = null;
+      if (next.busy && next.busyKind === "manual") {
+        next.status = LIVE_STATUS.SYNCING;
+      } else if (next.status === LIVE_STATUS.AUTO_SYNCED) {
+        next.status = LIVE_STATUS.SYNCED;
+      } else if (next.status === LIVE_STATUS.AUTO_ARMED) {
+        next.status = LIVE_STATUS.IDLE;
+      }
+      return next;
+    }
+    switch (type) {
+      case "manual-start":
+        if (current.busy) return current;
+        next.enabled = true;
+        next.busy = true;
+        next.busyKind = "manual";
+        next.status = LIVE_STATUS.SYNCING;
+        next.error = null;
+        return next;
+      case "manual-success":
+        next.enabled = true;
+        next.busy = false;
+        next.busyKind = null;
+        next.status = LIVE_STATUS.SYNCED;
+        next.error = null;
+        return next;
+      case "manual-failure":
+        next.enabled = true;
+        next.busy = false;
+        next.busyKind = null;
+        next.error = message;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "auto-start":
+        if (!next.auto || current.busy) return current;
+        next.enabled = true;
+        next.busy = true;
+        next.busyKind = "auto";
+        next.status = LIVE_STATUS.AUTO_ARMED;
+        next.error = null;
+        return next;
+      case "auto-success":
+        next.busy = false;
+        next.busyKind = null;
+        next.status = next.auto ? LIVE_STATUS.AUTO_SYNCED : LIVE_STATUS.SYNCED;
+        next.error = null;
+        return next;
+      case "auto-failure":
+        next.busy = false;
+        next.busyKind = null;
+        next.error = message;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "target-changed":
+      case "resource-changed":
+        next.error = current.busy ? "目标已变化，请重新同步" : null;
+        next.busy = false;
+        next.busyKind = null;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "reset":
+        return createSyncRuntime();
+      default:
+        return current;
+    }
+  }
+  function validateLivePort(value) {
+    const port =
+      typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535)
+      return {
+        ok: false,
+        message: "端口必须是 1024–65535 之间的整数",
+      };
+    return { ok: true, port };
+  }
+  function formatLiveStartCommand(port = LIVE_DEFAULT_PORT, defaultPort = LIVE_DEFAULT_PORT) {
+    const parsed = Number(port);
+    if (!Number.isFinite(parsed) || parsed === defaultPort)
+      return "/lattice_models live start";
+    return `/lattice_models live start ${parsed}`;
+  }
+  function validateLivePackPaths(gameDir, packDir, fileSystem, pathModule) {
+    const invalid = (message) => ({ ok: false, reason: "invalid-pack-dir", message });
+    if (typeof gameDir !== "string" || typeof packDir !== "string")
+      return invalid("gameDir 和 packDir 必须是字符串路径");
+    if (
+      !gameDir.trim() ||
+      !packDir.trim() ||
+      gameDir.includes("\0") ||
+      packDir.includes("\0") ||
+      gameDir.length > 4096 ||
+      packDir.length > 4096
+    )
+      return invalid("gameDir 或 packDir 无效");
+    if (!pathModule.isAbsolute(gameDir) || !pathModule.isAbsolute(packDir))
+      return invalid("gameDir 和 packDir 必须是绝对路径");
+    if (
+      gameDir.split(/[\\/]/).includes("..") ||
+      packDir.split(/[\\/]/).includes("..")
+    )
+      return invalid("gameDir 和 packDir 不能包含 ..");
+    const normGameDir = pathModule.resolve(gameDir),
+      normPackDir = pathModule.resolve(packDir),
+      expected = pathModule.resolve(normGameDir, "resourcepacks", "lattice_live");
+    if (normPackDir !== expected)
+      return invalid("packDir 必须等于 gameDir/resourcepacks/lattice_live");
+    let gameStat, packStat, realGameDir, realPackDir;
+    try {
+      gameStat = fileSystem.statSync(normGameDir);
+    } catch {
+      return invalid("gameDir 不存在或无法访问");
+    }
+    try {
+      packStat = fileSystem.statSync(normPackDir);
+    } catch {
+      return invalid("packDir 必须存在且为目录（请先在游戏内执行 /lattice_models live start）");
+    }
+    if (!gameStat.isDirectory()) return invalid("gameDir 不是目录");
+    if (!packStat.isDirectory()) return invalid("packDir 不是目录");
+    try {
+      realGameDir = fileSystem.realpathSync(normGameDir);
+      realPackDir = fileSystem.realpathSync(normPackDir);
+    } catch {
+      return invalid("gameDir 或 packDir 无法解析真实路径");
+    }
+    const expectedReal = pathModule.join(realGameDir, "resourcepacks", "lattice_live");
+    if (
+      realPackDir !== expectedReal ||
+      pathModule.basename(realPackDir) !== "lattice_live" ||
+      pathModule.basename(pathModule.dirname(realPackDir)) !== "resourcepacks"
+    )
+      return invalid("packDir 解析符号链接后不在 gameDir/resourcepacks/lattice_live（拒绝符号链接逃逸）");
+    return { ok: true, normGameDir, normPackDir, realGameDir, realPackDir };
+  }
+  function defaultLivePidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    const proc = typeof process !== "undefined" ? process : null;
+    if (!proc || typeof proc.kill !== "function") return true;
+    if (proc.pid === pid) return true;
+    try {
+      proc.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return !!(error && error.code === "EPERM");
+    }
+  }
+  function isLoopbackAddress(address) {
+    if (typeof address !== "string") return false;
+    return (
+      address === "127.0.0.1" ||
+      address === "::1" ||
+      address === "::ffff:127.0.0.1" ||
+      /^127\./.test(address) ||
+      /^::ffff:127\./.test(address)
+    );
+  }
+  function jsonRespond(res, status, body) {
+    if (!res || res.writableEnded || res.destroyed) return;
+    const data = JSON.stringify(body);
+    const length =
+      typeof Buffer !== "undefined"
+        ? Buffer.byteLength(data)
+        : data.length;
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": length,
+      "Cache-Control": "no-store",
+    });
+    res.end(data);
+  }
+  function describeLiveListenError(error, port) {
+    const code = (error && error.code) || "unknown";
+    if (code === "EADDRINUSE")
+      return {
+        code,
+        message: `端口 ${port} 被占用，请在插件设置修改端口，并在游戏内输入 \`/lattice_models live start <新端口>\``,
+        command: "/lattice_models live start <新端口>",
+        suggestion: "请在插件设置修改端口（1024–65535），或在本窗口临时改用其它端口",
+      };
+    if (code === "EACCES")
+      return {
+        code,
+        message: `无法监听 127.0.0.1:${port}（没有权限）`,
+        command: formatLiveStartCommand(port),
+      };
+    return {
+      code,
+      message: `无法启动本机同步服务（127.0.0.1:${port}）：${(error && error.message) || code}`,
+    };
+  }
+  function createLiveSyncServer(options = {}) {
+    const httpModule = options.http || safeNodeRequire("http");
+    const fsModule = options.fs || safeNodeRequire("fs");
+    const pathModule = options.path || safeNodeRequire("path");
+    const cryptoModule = options.crypto || safeNodeRequire("crypto");
+    if (!httpModule || !fsModule || !pathModule)
+      throw Error("本机同步服务需要 Blockbench 桌面版的 Node 环境");
+    const host = options.host || "127.0.0.1";
+    const clock = options.now || (() => Date.now());
+    const pollTimeoutMs = Math.max(
+      0,
+      Math.min(10000, Number.isFinite(options.pollTimeoutMs) ? options.pollTimeoutMs : 10000),
+    );
+    const idleTimeoutMs = Number.isFinite(options.idleTimeoutMs)
+      ? options.idleTimeoutMs
+      : 25000;
+    const maxConnections = Number.isInteger(options.maxConnections)
+      ? options.maxConnections
+      : 32;
+    const maxBodyBytes = Number.isInteger(options.maxBodyBytes)
+      ? options.maxBodyBytes
+      : 16384;
+    const sweepIntervalMs = Number.isFinite(options.sweepIntervalMs)
+      ? options.sweepIntervalMs
+      : 5000;
+    const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
+      ? options.requestTimeoutMs
+      : 5000;
+    const longPollTimeoutMs = Number.isFinite(options.longPollTimeoutMs)
+      ? options.longPollTimeoutMs
+      : 15000;
+    const pidAlive =
+      typeof options.pidAlive === "function"
+        ? (...args) => { try { return !!options.pidAlive(...args); } catch { return false; } }
+        : defaultLivePidAlive;
+    const normalizeServerPort = (value) => {
+      if (value === undefined || value === null) return LIVE_DEFAULT_PORT;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535)
+        throw Error("端口必须是 1024–65535 之间的整数");
+      return parsed;
+    };
+    let port = normalizeServerPort(options.port),
+      boundPort = null,
+      currentServer = null,
+      listening = false,
+      listenError = null,
+      listenPromise = null,
+      sweepTimer = null,
+      connectionSeq = 0;
+    const connections = new Map(),
+      listeners = new Set();
+    let activeConnectionId = null;
+    const randomToken = () => {
+      try {
+        if (cryptoModule && cryptoModule.randomBytes)
+          return cryptoModule.randomBytes(4).toString("hex");
+      } catch {}
+      return Math.random().toString(36).slice(2, 10);
+    };
+    const pluginId = options.pluginId || `bb-${randomToken()}`;
+    const getPort = () => boundPort ?? port;
+    const hostLabel = () => `127.0.0.1:${getPort()} 或 localhost:${getPort()}`;
+    const hostAllowed = (value) => {
+      if (typeof value !== "string") return false;
+      const lower = value.trim().toLowerCase();
+      return (
+        lower === `127.0.0.1:${getPort()}` ||
+        lower === `localhost:${getPort()}`
+      );
+    };
+    function emitChange() {
+      const snapshot = getSnapshot();
+      for (const listener of [...listeners]) {
+        try {
+          listener(snapshot);
+        } catch (error) {
+          try { console.error("[Lattice live sync]", error); } catch {}
+        }
+      }
+    }
+    function getSnapshot() {
+      const activeId = activeConnectionId;
+      return {
+        listening,
+        host,
+        port: getPort(),
+        requestedPort: port,
+        error: listenError,
+        pluginId,
+        activeConnectionId: activeId,
+        connections: [...connections.values()].map((conn) => ({
+          connectionId: conn.connectionId,
+          sessionId: conn.sessionId,
+          pid: conn.pid,
+          gameDir: conn.gameDir,
+          packDir: conn.packDir,
+          label: conn.label,
+          latticeVersion: conn.latticeVersion,
+          protocol: conn.protocol,
+          connectedAt: conn.connectedAt,
+          lastSeen: conn.lastSeen,
+          active: conn.connectionId === activeId,
+          status: conn.online ? "已连接" : "已断开",
+          report: { ...conn.report },
+        })),
+      };
+    }
+    function addEvent(conn, event) {
+      if (!conn) return null;
+      conn.seq += 1;
+      const entry = { seq: conn.seq, ...event };
+      conn.events.push(entry);
+      if (conn.events.length > 100)
+        conn.events.splice(0, conn.events.length - 100);
+      wake(conn);
+      return entry;
+    }
+    function deliverPoll(conn, res, since) {
+      const delivered = conn.events.filter((event) => event.seq > since);
+      if (delivered.length) {
+        const maxSeq = delivered[delivered.length - 1].seq;
+        conn.events = conn.events.filter((event) => event.seq > maxSeq);
+      } else {
+        conn.events = conn.events.filter((event) => event.seq > since);
+      }
+      conn.lastSeen = clock();
+      jsonRespond(res, 200, {
+        ok: true,
+        serverTime: clock(),
+        events: delivered,
+      });
+    }
+    function wake(conn) {
+      const pending = conn && conn.pendingPoll;
+      if (!pending) return;
+      conn.pendingPoll = null;
+      clearTimeout(pending.timer);
+      deliverPoll(conn, pending.res, pending.since);
+    }
+    function promoteAfterActiveRemoved() {
+      if (activeConnectionId && connections.has(activeConnectionId)) return;
+      const remaining = [...connections.values()];
+      if (!remaining.length) {
+        activeConnectionId = null;
+        return;
+      }
+      if (remaining.length === 1) {
+        activeConnectionId = remaining[0].connectionId;
+        addEvent(remaining[0], { type: "active", active: true });
+        return;
+      }
+      const preferred =
+        typeof options.getPreferredGameDir === "function"
+          ? options.getPreferredGameDir()
+          : null;
+      if (preferred) {
+        const matches = remaining.filter(
+          (conn) => conn.realGameDir === preferred || conn.gameDir === preferred,
+        );
+        if (matches.length === 1) {
+          activeConnectionId = matches[0].connectionId;
+          addEvent(matches[0], { type: "active", active: true });
+          return;
+        }
+      }
+      activeConnectionId = null;
+    }
+    function removeConnection(id, choose = {}) {
+      const conn = connections.get(id);
+      if (!conn) return false;
+      connections.delete(id);
+      conn.online = false;
+      const pending = conn.pendingPoll;
+      conn.pendingPoll = null;
+      if (pending) {
+        clearTimeout(pending.timer);
+        if (!pending.res.writableEnded && choose.expired !== false)
+          jsonRespond(pending.res, 410, {
+            ok: false,
+            reason: "connection-expired",
+            message: "连接已失效，请重新 connect",
+          });
+      }
+      if (activeConnectionId === id) {
+        activeConnectionId = null;
+        if (!choose.noPromote) promoteAfterActiveRemoved();
+      }
+      if (!choose.silent) emitChange();
+      return true;
+    }
+    function setActive(connectionId) {
+      const target = connections.get(connectionId);
+      if (!target)
+        return { ok: false, reason: "unknown-connection", message: "连接不存在或已断开" };
+      if (activeConnectionId === connectionId)
+        return { ok: true, changed: false, connectionId };
+      const previousId = activeConnectionId;
+      activeConnectionId = connectionId;
+      if (previousId) {
+        const previous = connections.get(previousId);
+        if (previous)
+          addEvent(previous, {
+            type: "detach",
+            reason: "switched",
+            message: "已切换到另一个游戏客户端",
+            label: target.label || "",
+          });
+      }
+      addEvent(target, { type: "active", active: true });
+      emitChange();
+      return { ok: true, changed: true, connectionId };
+    }
+    function pushPublish(connectionId, resource, generation) {
+      if (connectionId && typeof connectionId === "object") {
+        const payload = connectionId;
+        connectionId = payload.connectionId;
+        resource = payload.resource;
+        generation = payload.generation;
+      }
+      const id = connectionId || activeConnectionId;
+      const conn = id ? connections.get(id) : null;
+      if (!conn) return false;
+      addEvent(conn, { type: "publish", resource, generation });
+      return true;
+    }
+    function sweepConnections() {
+      const timestamp = clock();
+      let changed = false;
+      for (const conn of [...connections.values()]) {
+        const deadPid = !pidAlive(conn.pid);
+        const stale =
+          !conn.pendingPoll && timestamp - conn.lastSeen > idleTimeoutMs;
+        if (deadPid || stale) {
+          removeConnection(conn.connectionId, {
+            reason: deadPid ? "pid-dead" : "timeout",
+            expired: true,
+            silent: true,
+          });
+          changed = true;
+        }
+      }
+      if (changed) emitChange();
+    }
+    function startSweep() {
+      if (sweepTimer) return;
+      sweepTimer = setInterval(sweepConnections, sweepIntervalMs);
+      if (sweepTimer && typeof sweepTimer.unref === "function") sweepTimer.unref();
+    }
+    function stopSweep() {
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    }
+    function readJsonBody(req, res, callback) {
+      let done = false, size = 0;
+      const chunks = [];
+      const fail = (status, reason, message) => {
+        if (done) return;
+        done = true;
+        jsonRespond(res, status, { ok: false, reason, message });
+        try { req.resume(); } catch {}
+      };
+      req.on("data", (chunk) => {
+        if (done) return;
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          fail(400, "invalid-request", "请求体超过 16 KiB 限制");
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (done) return;
+        done = true;
+        let text = "";
+        try { text = Buffer.concat(chunks).toString("utf8"); } catch { text = String(chunks.join("")); }
+        let body;
+        try {
+          body = text ? JSON.parse(text) : null;
+        } catch {
+          return jsonRespond(res, 400, {
+            ok: false,
+            reason: "invalid-request",
+            message: "请求体不是有效的 JSON",
+          });
+        }
+        callback(body);
+      });
+      req.on("error", () => { done = true; });
+    }
+    function handleConnect(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      if (body.protocol !== 1)
+        return jsonRespond(res, 426, {
+          ok: false,
+          reason: "protocol-mismatch",
+          message: "Blockbench 插件 Lattice 协议版本不兼容，请更新插件/模组",
+        });
+      if (
+        typeof body.sessionId !== "string" ||
+        !body.sessionId.trim() ||
+        body.sessionId.length > 128
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "sessionId 无效",
+        });
+      if (
+        !Number.isInteger(body.pid) ||
+        body.pid <= 0 ||
+        body.pid > 2147483647
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "pid 无效",
+        });
+      if (
+        body.label !== undefined &&
+        (typeof body.label !== "string" || body.label.length > 200)
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "label 无效",
+        });
+      if (
+        body.latticeVersion !== undefined &&
+        (typeof body.latticeVersion !== "string" ||
+          body.latticeVersion.length > 64)
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "latticeVersion 无效",
+        });
+      const validated = validateLivePackPaths(
+        body.gameDir,
+        body.packDir,
+        fsModule,
+        pathModule,
+      );
+      if (!validated.ok)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-pack-dir", message: validated.message,
+        });
+      sweepConnections();
+      if (connections.size >= maxConnections)
+        return jsonRespond(res, 503, {
+          ok: false,
+          reason: "server-busy",
+          message: "Blockbench 插件连接数量已达上限，请关闭部分游戏客户端",
+        });
+      const label =
+        typeof body.label === "string" && body.label.trim()
+          ? body.label.trim()
+          : "Minecraft 客户端";
+      let inheritedActive = false;
+      for (const existing of [...connections.values()]) {
+        if (
+          existing.realGameDir === validated.realGameDir ||
+          existing.gameDir === validated.normGameDir ||
+          (existing.pid === body.pid && !pidAlive(existing.pid))
+        ) {
+          if (activeConnectionId === existing.connectionId)
+            inheritedActive = true;
+          removeConnection(existing.connectionId, {
+            silent: true,
+            noPromote: true,
+            expired: true,
+          });
+        }
+      }
+      if (activeConnectionId && !connections.has(activeConnectionId))
+        activeConnectionId = null;
+      const conn = {
+        connectionId: `conn-${(connectionSeq += 1)}-${randomToken()}`,
+        sessionId: body.sessionId,
+        pid: body.pid,
+        gameDir: validated.normGameDir,
+        packDir: validated.normPackDir,
+        realGameDir: validated.realGameDir,
+        realPackDir: validated.realPackDir,
+        label,
+        latticeVersion:
+          typeof body.latticeVersion === "string" ? body.latticeVersion : "",
+        protocol: 1,
+        connectedAt: clock(),
+        lastSeen: clock(),
+        online: true,
+        seq: 0,
+        events: [],
+        pendingPoll: null,
+        report: {
+          playerInWorld: false,
+          mounted: false,
+          lastMarkerGeneration: null,
+          completedReloads: 0,
+          lastError: null,
+        },
+      };
+      let active = false;
+      if (inheritedActive) active = true;
+      else if (!activeConnectionId) {
+        const preference =
+          typeof options.getPreferredGameDir === "function"
+            ? options.getPreferredGameDir()
+            : null;
+        if (connections.size === 0) active = true;
+        else if (
+          preference &&
+          (preference === validated.realGameDir ||
+            preference === validated.normGameDir)
+        )
+          active = true;
+      }
+      connections.set(conn.connectionId, conn);
+      if (active) activeConnectionId = conn.connectionId;
+      emitChange();
+      return jsonRespond(res, 200, {
+        ok: true,
+        protocol: 1,
+        pluginId,
+        connectionId: conn.connectionId,
+        active,
+        pollTimeoutMs,
+      });
+    }
+    function handleEvents(req, res, url) {
+      const connectionId = url.searchParams.get("connectionId");
+      if (!connectionId)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "缺少 connectionId",
+        });
+      const conn = connections.get(connectionId);
+      if (!conn)
+        return jsonRespond(res, 404, {
+          ok: false,
+          reason: "unknown-connection",
+          message: "连接已失效，请重新 connect",
+        });
+      conn.lastSeen = clock();
+      let since = Number.parseInt(url.searchParams.get("since") || "0", 10);
+      if (!Number.isFinite(since) || since < 0) since = 0;
+      let wait = Number.parseInt(
+        url.searchParams.get("wait") || String(pollTimeoutMs),
+        10,
+      );
+      if (!Number.isFinite(wait) || wait < 0) wait = 0;
+      wait = Math.min(wait, pollTimeoutMs);
+      if (conn.pendingPoll)
+        return jsonRespond(res, 400, {
+          ok: false,
+          reason: "invalid-request",
+          message: "该连接已有挂起的长轮询请求",
+        });
+      if (wait === 0 || conn.events.some((event) => event.seq > since))
+        return deliverPoll(conn, res, since);
+      const entry = { res, since, timer: null };
+      entry.timer = setTimeout(() => {
+        if (conn.pendingPoll === entry) {
+          conn.pendingPoll = null;
+          deliverPoll(conn, res, since);
+        }
+      }, wait);
+      if (entry.timer && typeof entry.timer.unref === "function")
+        entry.timer.unref();
+      conn.pendingPoll = entry;
+      res.on("close", () => {
+        if (conn.pendingPoll === entry && !res.writableEnded) {
+          clearTimeout(entry.timer);
+          conn.pendingPoll = null;
+          removeConnection(conn.connectionId, { reason: "poll-closed" });
+        }
+      });
+    }
+    function handleStatus(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      const conn =
+        typeof body.connectionId === "string"
+          ? connections.get(body.connectionId)
+          : null;
+      if (!conn)
+        return jsonRespond(res, 404, {
+          ok: false,
+          reason: "unknown-connection",
+          message: "连接已失效，请重新 connect",
+        });
+      conn.lastSeen = clock();
+      conn.report = {
+        playerInWorld: !!body.playerInWorld,
+        mounted: !!body.mounted,
+        lastMarkerGeneration:
+          typeof body.lastMarkerGeneration === "string"
+            ? body.lastMarkerGeneration.slice(0, 200)
+            : null,
+        completedReloads: Number.isFinite(body.completedReloads)
+          ? Math.max(0, Math.floor(body.completedReloads))
+          : 0,
+        lastError:
+          body.lastError == null ? null : String(body.lastError).slice(0, 500),
+      };
+      emitChange();
+      return jsonRespond(res, 200, {
+        ok: true,
+        active: activeConnectionId === conn.connectionId,
+      });
+    }
+    function handleDisconnect(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      if (typeof body.connectionId !== "string" || !body.connectionId)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "缺少 connectionId",
+        });
+      if (connections.has(body.connectionId))
+        removeConnection(body.connectionId, {
+          reason: typeof body.reason === "string" ? body.reason : "disconnect",
+          expired: true,
+        });
+      return jsonRespond(res, 200, { ok: true });
+    }
+    function handleRequest(req, res) {
+      let timeoutSet = false;
+      const setReqTimeout = (ms) => {
+        if (timeoutSet) return;
+        timeoutSet = true;
+        try {
+          req.setTimeout(ms, () => {
+            if (!res.writableEnded)
+              jsonRespond(res, 408, {
+                ok: false, reason: "timeout", message: "请求超时",
+              });
+            try { req.destroy(); } catch {}
+          });
+        } catch {}
+      };
+      const fail = (status, reason, message) =>
+        jsonRespond(res, status, { ok: false, reason, message });
+      try {
+        const remote = req.socket && req.socket.remoteAddress;
+        if (!isLoopbackAddress(remote)) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(403, "forbidden-origin", "仅允许本机回环地址访问");
+        }
+        if (!hostAllowed(req.headers && req.headers.host)) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            403,
+            "forbidden-host",
+            `Host 校验失败：仅接受 ${hostLabel()}`,
+          );
+        }
+        if (
+          req.headers &&
+          (req.headers.origin !== undefined || req.headers.referer !== undefined)
+        ) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            403,
+            "forbidden-origin",
+            "拒绝带 Origin/Referer 的浏览器跨站请求",
+          );
+        }
+        let url;
+        try {
+          url = new URL(req.url || "/", `http://${host}`);
+        } catch {
+          setReqTimeout(requestTimeoutMs);
+          return fail(400, "invalid-request", "请求地址无效");
+        }
+        const protocolHeader =
+          req.headers && req.headers["x-lattice-protocol"];
+        if (protocolHeader === undefined) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            400,
+            "invalid-request",
+            "缺少 X-Lattice-Protocol: 1 请求头",
+          );
+        }
+        if (String(protocolHeader) !== "1") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            426,
+            "protocol-mismatch",
+            "Blockbench 插件 Lattice 协议版本不兼容，请更新插件/模组",
+          );
+        }
+        if (req.method === "GET") {
+          if (url.pathname === "/api/v1/events") {
+            setReqTimeout(longPollTimeoutMs);
+            return handleEvents(req, res, url);
+          }
+          setReqTimeout(requestTimeoutMs);
+          return fail(404, "not-found", "接口不存在");
+        }
+        if (req.method !== "POST") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(405, "method-not-allowed", "不支持的请求方法");
+        }
+        const contentType = String(
+          (req.headers && req.headers["content-type"]) || "",
+        )
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        if (contentType !== "application/json") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            400,
+            "invalid-request",
+            "Content-Type 必须为 application/json",
+          );
+        }
+        setReqTimeout(requestTimeoutMs);
+        if (url.pathname === "/api/v1/connect")
+          return readJsonBody(req, res, (body) => handleConnect(body, res));
+        if (url.pathname === "/api/v1/status")
+          return readJsonBody(req, res, (body) => handleStatus(body, res));
+        if (url.pathname === "/api/v1/disconnect")
+          return readJsonBody(req, res, (body) => handleDisconnect(body, res));
+        return fail(404, "not-found", "接口不存在");
+      } catch {
+        try { fail(500, "internal-error", "插件内部错误"); } catch {}
+      }
+    }
+    function start(portOverride) {
+      let targetPort = port;
+      if (portOverride !== undefined) {
+        try {
+          targetPort = normalizeServerPort(portOverride);
+        } catch (error) {
+          listenError = {
+            code: "EINVAL",
+            message: String(error.message || error),
+          };
+          emitChange();
+          return Promise.resolve({
+            ok: false,
+            error: listenError,
+            host,
+            port: getPort(),
+          });
+        }
+        port = targetPort;
+      }
+      if (currentServer && listening)
+        return Promise.resolve({
+          ok: true,
+          host,
+          port: getPort(),
+          address: `${host}:${getPort()}`,
+        });
+      if (listenPromise) return listenPromise;
+      listenError = null;
+      const server = httpModule.createServer(handleRequest);
+      currentServer = server;
+      server.on("clientError", (_error, socket) => {
+        try {
+          socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        } catch {}
+      });
+      listenPromise = new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          listenPromise = null;
+          resolve(result);
+        };
+        const onError = (error) => {
+          listening = false;
+          boundPort = null;
+          listenError = describeLiveListenError(error, targetPort);
+          if (currentServer === server) currentServer = null;
+          try {
+            server.close();
+          } catch {}
+          stopSweep();
+          emitChange();
+          finish({
+            ok: false,
+            error: listenError,
+            host,
+            port: targetPort,
+          });
+        };
+        server.once("error", onError);
+        server.listen(targetPort, host, () => {
+          server.removeListener("error", onError);
+          server.on("error", (error) => {
+            listenError = describeLiveListenError(error, getPort());
+            emitChange();
+          });
+          listening = true;
+          listenError = null;
+          const address = server.address();
+          boundPort =
+            address && typeof address === "object" ? address.port : targetPort;
+          if (targetPort === 0) port = boundPort;
+          startSweep();
+          emitChange();
+          finish({
+            ok: true,
+            host,
+            port: boundPort,
+            address: `${host}:${boundPort}`,
+          });
+        });
+      });
+      return listenPromise;
+    }
+    function stop() {
+      stopSweep();
+      for (const conn of [...connections.values()]) {
+        addEvent(conn, {
+          type: "detach",
+          reason: "plugin-closed",
+          message: "Blockbench 已关闭",
+        });
+        wake(conn);
+      }
+      const server = currentServer;
+      currentServer = null;
+      listening = false;
+      boundPort = null;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          connections.clear();
+          activeConnectionId = null;
+          listenError = null;
+          emitChange();
+          resolve();
+        };
+        if (!server) {
+          finish();
+          return;
+        }
+        try {
+          server.close(() => finish());
+        } catch {
+          finish();
+        }
+        try {
+          if (typeof server.closeIdleConnections === "function")
+            server.closeIdleConnections();
+        } catch {}
+        const timer = setTimeout(() => {
+          try {
+            if (typeof server.closeAllConnections === "function")
+              server.closeAllConnections();
+          } catch {}
+          finish();
+        }, 100);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      });
+    }
+    function restart(newPort) {
+      if (newPort !== undefined) {
+        try {
+          port = normalizeServerPort(newPort);
+        } catch (error) {
+          const failed = {
+            code: "EINVAL",
+            message: String(error.message || error),
+          };
+          listenError = failed;
+          emitChange();
+          return Promise.resolve({
+            ok: false,
+            error: failed,
+            host,
+            port: getPort(),
+          });
+        }
+      }
+      return stop().then(() => start());
+    }
+    const controller = {
+      start,
+      stop,
+      restart,
+      setActive,
+      switchActive: setActive,
+      getSnapshot,
+      getConnections() {
+        return getSnapshot().connections;
+      },
+      getActiveConnection() {
+        const conn = activeConnectionId
+          ? connections.get(activeConnectionId)
+          : null;
+        if (!conn) return null;
+        return {
+          connectionId: conn.connectionId,
+          label: conn.label,
+          gameDir: conn.gameDir,
+          packDir: conn.packDir,
+          realPackDir: conn.realPackDir,
+          pid: conn.pid,
+          sessionId: conn.sessionId,
+        };
+      },
+      pushPublish,
+      sweep: sweepConnections,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      get listening() {
+        return listening;
+      },
+      get port() {
+        return getPort();
+      },
+      get requestedPort() {
+        return port;
+      },
+      get error() {
+        return listenError;
+      },
+      get pluginId() {
+        return pluginId;
+      },
+      get activeConnectionId() {
+        return activeConnectionId;
+      },
+      get host() {
+        return host;
+      },
+    };
+    return controller;
+  }
+  function createLiveSyncSession(options = {}) {
+    const getProjects =
+        typeof options.getProjects === "function" ? options.getProjects : () => [],
+      isDesktop =
+        typeof options.isDesktop === "function" ? options.isDesktop : () => true,
+      server = options.server || null,
+      getFs =
+        typeof options.getFs === "function"
+          ? options.getFs
+          : () => safeNodeRequire("fs"),
+      getPath =
+        typeof options.getPath === "function"
+          ? options.getPath
+          : () => safeNodeRequire("path");
+    const listeners = new Set(),
+      runtimes = new Map(),
+      meta = new Map();
+    let lastActiveId = server ? server.activeConnectionId || null : null,
+      notifying = false,
+      disposed = false,
+      unsubscribeServer = null;
+    const keyOf = (project, index) => {
+      if (!project) return `index:${index}`;
+      if (project.uuid != null && project.uuid !== "") return `uuid:${project.uuid}`;
+      if (project.save_path) return `path:${project.save_path}`;
+      return project;
+    };
+    function emit() {
+      if (notifying || disposed) return;
+      notifying = true;
+      try {
+        for (const listener of [...listeners]) {
+          try {
+            listener();
+          } catch (error) {
+            try { console.error("[Lattice live sync]", error); } catch {}
+          }
+        }
+      } finally {
+        notifying = false;
+      }
+    }
+    function syncActive() {
+      if (!server) return false;
+      const active = server.activeConnectionId || null;
+      if (active === lastActiveId) return false;
+      lastActiveId = active;
+      for (const [key, runtime] of runtimes)
+        runtimes.set(key, applySyncEvent(runtime, { type: "target-changed" }));
+      return true;
+    }
+    if (server && typeof server.subscribe === "function") {
+      unsubscribeServer = server.subscribe(() => {
+        if (syncActive()) emit();
+      });
+    }
+    function refreshState() {
+      const projects = getProjects() || [];
+      const entries = resolveProjectResources(projects);
+      const present = new Set();
+      for (let i = 0; i < projects.length; i++) present.add(keyOf(projects[i], i));
+      for (const key of [...runtimes.keys()]) {
+        if (!present.has(key)) {
+          runtimes.delete(key);
+          meta.delete(key);
+        }
+      }
+      for (let i = 0; i < projects.length; i++) {
+        const project = projects[i],
+          mapping = entries[i],
+          key = keyOf(project, i);
+        if (!runtimes.has(key)) {
+          runtimes.set(key, createSyncRuntime());
+          meta.set(key, {
+            resource: mapping.ok ? mapping.resource : null,
+            targetId: null,
+          });
+        }
+        const runtime = runtimes.get(key),
+          info = meta.get(key),
+          resource = mapping.ok ? mapping.resource : null;
+        if (info.resource !== resource) {
+          if (!runtime.busy) {
+            const next = applySyncEvent(runtime, { type: "resource-changed" });
+            if (
+              next.status !== runtime.status ||
+              next.busy !== runtime.busy ||
+              next.error !== runtime.error
+            ) {
+              runtimes.set(key, next);
+            }
+          }
+          info.resource = resource;
+        }
+      }
+      syncActive();
+      return { projects, entries };
+    }
+    function buildView() {
+      const { projects, entries } = refreshState();
+      return {
+        projects: projects.map((project, index) => ({
+          key: keyOf(project, index),
+          project,
+          mapping: entries[index],
+          runtime: runtimes.get(keyOf(project, index)) || createSyncRuntime(),
+        })),
+        activeConnection: server ? server.getActiveConnection() : null,
+        connections: server ? server.getSnapshot().connections : [],
+        server: server ? server.getSnapshot() : null,
+      };
+    }
+    function validateProjectForSync(project, mapping) {
+      if (!isDesktop())
+        throw Error("自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）");
+      if (!project || typeof project !== "object") throw Error("工程无效");
+      if (!project.save_path)
+        throw Error("请先保存工程为 .bbmodel 文件后再同步");
+      if (!/\.bbmodel$/i.test(project.save_path))
+        throw Error("新默认模式仅支持 .bbmodel 工程；Java/Bedrock 请使用高级手动模式");
+      if (project.saved !== true)
+        throw Error("工程有未保存修改，请先保存后再同步");
+      if (!mapping) throw Error("无法计算工程映射名");
+      if (mapping.error) throw Error(mapping.error);
+      if (!mapping.resource) throw Error("无法计算工程资源 ID");
+    }
+    function requireActiveTarget() {
+      if (!server || !server.listening)
+        throw Error("本机同步服务未启动：请检查插件端口设置与端口占用情况");
+      const target = server.getActiveConnection();
+      if (target) return target;
+      const list = server.getConnections();
+      if (!list.length)
+        throw Error("未连接游戏客户端：请确认已在游戏中执行 /lattice_models live start，且端口与插件一致");
+      throw Error("当前没有活动的游戏客户端：请在 Blockbench 连接列表点击“设为活动”后再同步");
+    }
+    function readProjectModel(project) {
+      const fsModule = getFs(), pathModule = getPath();
+      if (!fsModule || !pathModule)
+        throw Error("无法读取本地文件（桌面环境不可用）");
+      let text;
+      try {
+        text = fsModule.readFileSync(project.save_path, "utf8");
+      } catch {
+        throw Error(`无法读取工程文件：${project.save_path}（请确认文件已保存且可读取）`);
+      }
+      let model;
+      try {
+        model = JSON.parse(text);
+      } catch (error) {
+        throw Error(`工程文件不是有效的 JSON：${error.message}`);
+      }
+      if (!model || typeof model !== "object" || Array.isArray(model))
+        throw Error("工程文件不是有效的 .bbmodel JSON 对象");
+      const extension = readExtension(model, "bbmodel");
+      if (extension !== undefined) {
+        try {
+          validate(extension);
+        } catch (error) {
+          throw Error(`Lattice 组件校验失败：${error.message}`);
+        }
+      }
+      return model;
+    }
+    function assertTargetStillSafe(target) {
+      const current = server.getActiveConnection();
+      if (!current || current.connectionId !== target.connectionId)
+        throw Error("目标客户端已变化，请重新同步");
+      const fsModule = getFs();
+      let real;
+      try {
+        real = fsModule.realpathSync(target.packDir);
+      } catch {
+        throw Error("目标资源包目录不可访问：请确认游戏已创建 resourcepacks/lattice_live 后重新连接");
+      }
+      if (real !== target.realPackDir)
+        throw Error("目标资源包目录已变化（可能被符号链接替换），请重新连接游戏后再同步");
+    }
+    function performSync(project, mapping) {
+      validateProjectForSync(project, mapping);
+      const target = requireActiveTarget();
+      const model = readProjectModel(project);
+      assertTargetStillSafe(target);
+      const fsModule = getFs(), pathModule = getPath();
+      const published = writeLivePackEx(
+        fsModule,
+        pathModule,
+        { directory: target.realPackDir, resource: mapping.resource },
+        model,
+      );
+      if (server.pushPublish)
+        server.pushPublish(target.connectionId, mapping.resource, published.generation);
+      return { ...published, connectionId: target.connectionId };
+    }
+    function setAuto(project, value) {
+      const { projects } = refreshState();
+      const index = projects.indexOf(project);
+      if (index < 0) throw Error("工程已关闭，无法修改同步设置");
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      runtime = applySyncEvent(runtime, { type: "auto", value: !!value });
+      runtimes.set(key, runtime);
+      emit();
+      return { ...runtime };
+    }
+    function manualSync(project) {
+      const state = refreshState();
+      const projects = state.projects,
+        index = projects.indexOf(project);
+      if (index < 0) return { ok: false, error: "工程已关闭，无法同步" };
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      if (runtime.busy)
+        return { ok: false, error: "该工程正在同步中", status: runtime.status };
+      runtime = applySyncEvent(runtime, { type: "manual-start" });
+      runtimes.set(key, runtime);
+      const mapping = state.entries[index];
+      try {
+        const result = performSync(project, mapping);
+        const info = meta.get(key) || {};
+        info.resource = mapping.resource || info.resource;
+        info.targetId = result.connectionId;
+        meta.set(key, info);
+        runtime = applySyncEvent(runtime, { type: "manual-success" });
+        runtimes.set(key, runtime);
+        emit();
+        return {
+          ok: true,
+          resource: result.resource,
+          generation: result.generation,
+          path: result.path,
+          status: runtime.status,
+        };
+      } catch (error) {
+        const message = String((error && error.message) || error || "同步失败");
+        runtime = applySyncEvent(runtime, {
+          type: "manual-failure",
+          error: message,
+        });
+        runtimes.set(key, runtime);
+        emit();
+        return { ok: false, error: message, status: runtime.status };
+      }
+    }
+    function autoSyncProject(project) {
+      const state = refreshState();
+      const projects = state.projects,
+        index = projects.indexOf(project);
+      if (index < 0) return { ok: false, skipped: "project-closed" };
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      if (!runtime.auto) return { ok: false, skipped: "auto-off" };
+      if (runtime.busy)
+        return { ok: false, skipped: "busy", status: runtime.status };
+      runtime = applySyncEvent(runtime, { type: "auto-start" });
+      runtimes.set(key, runtime);
+      const mapping = state.entries[index];
+      try {
+        const result = performSync(project, mapping);
+        const info = meta.get(key) || {};
+        info.resource = mapping.resource || info.resource;
+        info.targetId = result.connectionId;
+        meta.set(key, info);
+        runtime = applySyncEvent(runtime, { type: "auto-success" });
+        runtimes.set(key, runtime);
+        emit();
+        return {
+          ok: true,
+          resource: result.resource,
+          generation: result.generation,
+          path: result.path,
+          status: runtime.status,
+        };
+      } catch (error) {
+        const message = String((error && error.message) || error || "自动同步失败");
+        runtime = applySyncEvent(runtime, {
+          type: "auto-failure",
+          error: message,
+        });
+        runtimes.set(key, runtime);
+        emit();
+        return { ok: false, error: message, status: runtime.status };
+      }
+    }
+    function onSaved(input, maybePath) {
+      let project = null, path = null;
+      if (input && typeof input === "object") {
+        project = input.project || input;
+        path = maybePath || input.path || null;
+      } else if (typeof input === "string") path = input;
+      refreshState();
+      const projects = getProjects() || [];
+      let matched = null;
+      if (project && projects.includes(project)) matched = project;
+      if (!matched && path)
+        matched =
+          projects.find(
+            (p) => p && (p.save_path === path || p.export_path === path),
+          ) || null;
+      if (!matched) return { ok: false, skipped: "project-not-open" };
+      if (matched.saved !== true) return { ok: false, skipped: "unsaved" };
+      const index = projects.indexOf(matched),
+        runtime = runtimes.get(keyOf(matched, index));
+      if (!runtime || !runtime.auto) return { ok: false, skipped: "auto-off" };
+      return autoSyncProject(matched);
+    }
+    function batchSync() {
+      const state = refreshState();
+      const projects = state.projects,
+        entries = state.entries;
+      const targets = [];
+      for (let i = 0; i < projects.length; i++) {
+        const key = keyOf(projects[i], i),
+          runtime = runtimes.get(key);
+        if (runtime && runtime.enabled)
+          targets.push({ project: projects[i], mapping: entries[i], key });
+      }
+      if (!targets.length) {
+        emit();
+        return {
+          ok: true,
+          results: [],
+          message: "没有已启用的工程：请先在工程行点击“立即同步”或勾选“开启自动同步”",
+        };
+      }
+      let activeTarget = null, activeError = null;
+      try {
+        activeTarget = requireActiveTarget();
+      } catch (error) {
+        activeError = String((error && error.message) || error);
+      }
+      const results = [];
+      if (activeError) {
+        for (const target of targets) {
+          let runtime = runtimes.get(target.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, { type: "manual-start" });
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: activeError,
+          });
+          runtimes.set(target.key, runtime);
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: activeError,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: activeError };
+      }
+      const prepared = [];
+      for (const target of targets) {
+        let runtime = runtimes.get(target.key) || createSyncRuntime();
+        if (runtime.busy) {
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: "该工程正在同步中",
+            status: runtime.status,
+          });
+          continue;
+        }
+        runtime = applySyncEvent(runtime, { type: "manual-start" });
+        runtimes.set(target.key, runtime);
+        try {
+          validateProjectForSync(target.project, target.mapping);
+          const model = readProjectModel(target.project);
+          const current = server.getActiveConnection();
+          if (!current || current.connectionId !== activeTarget.connectionId)
+            throw Error("目标客户端已变化，请重新同步");
+          prepared.push({ ...target, model });
+        } catch (error) {
+          const message = String((error && error.message) || error);
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(target.key, runtime);
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+      }
+      if (!prepared.length) {
+        emit();
+        return { ok: false, results };
+      }
+      let targetChangedMessage = null;
+      try {
+        assertTargetStillSafe(activeTarget);
+      } catch (error) {
+        targetChangedMessage = String((error && error.message) || error);
+      }
+      if (targetChangedMessage) {
+        const message = targetChangedMessage;
+        for (const item of prepared) {
+          let runtime = runtimes.get(item.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(item.key, runtime);
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: message };
+      }
+      let batch;
+      try {
+        const fsModule = getFs(), pathModule = getPath();
+        batch = writeLivePackBatchEx(
+          fsModule,
+          pathModule,
+          activeTarget.realPackDir,
+          prepared.map((item) => ({
+            resource: item.mapping.resource,
+            model: item.model,
+          })),
+        );
+      } catch (error) {
+        const message = String((error && error.message) || error || "写入失败");
+        for (const item of prepared) {
+          let runtime = runtimes.get(item.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(item.key, runtime);
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: message };
+      }
+      let lastSuccess = null;
+      for (let i = 0; i < prepared.length; i++) {
+        const item = prepared[i],
+          writeResult = batch.results[i];
+        let runtime = runtimes.get(item.key) || createSyncRuntime();
+        if (writeResult && writeResult.ok) {
+          const info = meta.get(item.key) || {};
+          info.resource = item.mapping.resource;
+          info.targetId = activeTarget.connectionId;
+          meta.set(item.key, info);
+          runtime = applySyncEvent(runtime, { type: "manual-success" });
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: true,
+            resource: item.mapping.resource,
+            generation: writeResult.generation,
+            path: writeResult.path,
+            status: runtime.status,
+          });
+          lastSuccess = writeResult;
+        } else {
+          const message = (writeResult && writeResult.error) || "写入失败";
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        runtimes.set(item.key, runtime);
+      }
+      if (lastSuccess && server.pushPublish)
+        server.pushPublish(
+          activeTarget.connectionId,
+          lastSuccess.resource,
+          lastSuccess.generation,
+        );
+      emit();
+      return { ok: results.every((result) => result.ok), results };
+    }
+    function closeProject(project) {
+      let removed = false;
+      const uuid = project && project.uuid;
+      for (const key of [...runtimes.keys()]) {
+        if (
+          key === project ||
+          (uuid != null && key === `uuid:${uuid}`) ||
+          (project && project.save_path && key === `path:${project.save_path}`)
+        ) {
+          runtimes.delete(key);
+          meta.delete(key);
+          removed = true;
+        }
+      }
+      if (removed) emit();
+      return removed;
+    }
+    function dispose() {
+      disposed = true;
+      if (unsubscribeServer) unsubscribeServer();
+      unsubscribeServer = null;
+      listeners.clear();
+      runtimes.clear();
+      meta.clear();
+    }
+    return {
+      getView: buildView,
+      refresh: refreshState,
+      setAuto,
+      manualSync,
+      autoSyncProject,
+      onSaved,
+      batchSync,
+      closeProject,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose,
+      get server() {
+        return server;
+      },
+      isAuto(project) {
+        const projects = getProjects() || [];
+        const index = projects.indexOf(project);
+        if (index < 0) return false;
+        const runtime = runtimes.get(keyOf(project, index));
+        return !!(runtime && runtime.auto);
+      },
+    };
+  }
   const api = {
     validate,
     applyComponentBatch,
     writeLivePack,
+    writeLivePackEx,
+    writeLivePackBatchEx,
+    resolveProjectResource,
+    resolveProjectResources,
+    createSyncRuntime,
+    applySyncEvent,
+    LIVE_STATUS,
+    LIVE_DEFAULT_PORT,
+    validateLivePort,
+    formatLiveStartCommand,
+    validateLivePackPaths,
+    createLiveSyncServer,
+    createLiveSyncSession,
+    sha1Hex,
     solveCCD,
     springStep,
     particleState,
@@ -2399,6 +4319,16 @@
   const modes = [],
     configDisposers = [],
     syncConfigs = new WeakMap();
+  const LIVE_PORT_STORAGE_KEY = "lattice_live:port";
+  let liveSession = null,
+    liveServer = null,
+    livePanelParts = null,
+    livePanelTimer = null,
+    livePanelPainting = false,
+    livePanelScheduled = false,
+    liveTempPort = null,
+    livePortMessage = null,
+    liveBatchMessage = null;
   let panelState = { values: {}, fields: {}, bones: [] },
     selectionKey = "";
   const inConfigMode = () =>
@@ -4586,7 +6516,10 @@
           form,
           h("div", { class: "kasuga-row" }, [
             buttonNode("自动同步设置", configureSync),
-            buttonNode("立即同步", () => syncToGame(Project)),
+            buttonNode("立即同步", () => {
+              const result = manualSyncProject(Project);
+              if (!result.ok) throw Error(result.error || "同步失败");
+            }),
           ]),
         ]);
       },
@@ -4682,6 +6615,7 @@
     root.append(tabs);
     if (configMode === "ik") {
       renderLibIk(root);
+      appendLiveSyncPanel(root);
       rebuildEditor();
       updateIkArrows();
       return;
@@ -4839,22 +6773,7 @@
     button("放弃修改", () => refreshConfig(true), apply, "reset");
     root.append(apply);
     updatePending();
-    const syncSection = element("details");
-    syncSection.append(element("summary", {}, "保存后同步到游戏"));
-    const sync = element("div", { className: "kasuga-row" });
-    button("自动同步设置", configureSync, sync, "sync-config");
-    button("立即同步", () => syncToGame(Project), sync, "sync-now");
-    syncSection.append(sync);
-    syncSection.append(
-      element(
-        "p",
-        { className: "kasuga-hint" },
-        syncConfigs.get(Project)?.enabled
-          ? "保存后自动同步已开启"
-          : "同步未开启 · 游戏侧 /lattice_models live start",
-      ),
-    );
-    root.append(syncSection);
+    appendLiveSyncPanel(root);
     rebuildEditor();
     updateIkArrows();
   }
@@ -5389,6 +7308,605 @@
     if (d.wasPreview && commit && !preview) startPreview();
     if (failure) throw failure;
   }
+  function isDesktopHost() {
+    try {
+      return typeof isApp !== "undefined" && !!isApp;
+    } catch {
+      return false;
+    }
+  }
+  function readStoredLivePort() {
+    try {
+      const raw = localStorage.getItem(LIVE_PORT_STORAGE_KEY);
+      const checked = validateLivePort(raw == null ? LIVE_DEFAULT_PORT : raw);
+      if (checked.ok) return checked.port;
+    } catch {}
+    return LIVE_DEFAULT_PORT;
+  }
+  function getOpenProjects() {
+    try {
+      if (typeof ModelProject !== "undefined" && Array.isArray(ModelProject.all))
+        return ModelProject.all.filter(Boolean);
+    } catch {}
+    if (typeof Project !== "undefined" && Project) return [Project];
+    return [];
+  }
+  function ensureLiveSession() {
+    if (!liveSession) {
+      liveSession = createLiveSyncSession({
+        server: liveServer,
+        getProjects: getOpenProjects,
+        isDesktop: isDesktopHost,
+        getFs: () => safeNodeRequire("fs"),
+        getPath: () => safeNodeRequire("path"),
+      });
+      liveSession.subscribe(() => requestLivePanelPaint());
+    }
+    return liveSession;
+  }
+  function startLiveSyncService() {
+    if (!isDesktopHost()) return;
+    if (!liveServer) {
+      const port = liveTempPort ?? readStoredLivePort();
+      try {
+        liveServer = createLiveSyncServer({
+          port,
+          getPreferredGameDir: () => {
+            try {
+              return localStorage.getItem("lattice_live:lastActiveGameDir");
+            } catch {
+              return null;
+            }
+          },
+        });
+        liveServer.subscribe((snapshot) => {
+          const activeConn = snapshot.connections.find((conn) => conn.active);
+          if (activeConn) {
+            try {
+              localStorage.setItem(
+                "lattice_live:lastActiveGameDir",
+                activeConn.gameDir,
+              );
+            } catch {}
+          }
+          requestLivePanelPaint();
+        });
+        liveServer
+          .start()
+          .then((result) => {
+            if (result && !result.ok && result.error)
+              console.warn("[Lattice live sync]", result.error.message);
+            paintLivePanel();
+          })
+          .catch((error) => console.error("[Lattice live sync]", error));
+      } catch (error) {
+        livePortMessage = String((error && error.message) || error);
+      }
+    }
+    ensureLiveSession();
+  }
+  function stopLiveSyncService() {
+    if (livePanelTimer) {
+      clearInterval(livePanelTimer);
+      livePanelTimer = null;
+    }
+    if (liveServer) {
+      const server = liveServer;
+      liveServer = null;
+      try {
+        server.stop();
+      } catch {}
+    }
+    if (liveSession) {
+      try {
+        liveSession.dispose();
+      } catch {}
+      liveSession = null;
+    }
+    livePanelParts = null;
+    liveTempPort = null;
+    livePortMessage = null;
+    liveBatchMessage = null;
+  }
+  function requestLivePanelPaint() {
+    if (livePanelScheduled) return;
+    if (typeof requestAnimationFrame === "function") {
+      livePanelScheduled = true;
+      requestAnimationFrame(() => {
+        livePanelScheduled = false;
+        paintLivePanel();
+      });
+    } else paintLivePanel();
+  }
+  function applyLivePort(value, temporary = false) {
+    const checked = validateLivePort(value);
+    if (!checked.ok) {
+      livePortMessage = checked.message;
+      paintLivePanel();
+      return Promise.resolve({ ok: false, message: checked.message });
+    }
+    if (!isDesktopHost()) {
+      livePortMessage = "自动同步需要 Blockbench 桌面版的本地文件权限";
+      paintLivePanel();
+      return Promise.resolve({ ok: false, message: livePortMessage });
+    }
+    livePortMessage = null;
+    if (temporary) liveTempPort = checked.port;
+    else {
+      liveTempPort = null;
+      try {
+        localStorage.setItem(LIVE_PORT_STORAGE_KEY, String(checked.port));
+      } catch {}
+    }
+    if (!liveServer) startLiveSyncService();
+    const server = liveServer;
+    if (!server) {
+      livePortMessage = "本机同步服务无法启动";
+      paintLivePanel();
+      return Promise.resolve({ ok: false, message: livePortMessage });
+    }
+    const task = server.listening
+      ? server.restart(checked.port)
+      : server.start(checked.port);
+    return task.then((result) => {
+      if (!result || !result.ok)
+        livePortMessage =
+          (result && result.error && result.error.message) || "端口应用失败";
+      else livePortMessage = null;
+      paintLivePanel();
+      return result;
+    });
+  }
+  function copyLiveText(text) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text);
+        Blockbench.showQuickMessage("已复制命令");
+        return;
+      }
+    } catch {}
+    try {
+      const area = element("textarea", { value: text });
+      document.body.append(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+      Blockbench.showQuickMessage("已复制命令");
+    } catch {
+      throw Error("复制失败，请手动选择命令文本");
+    }
+  }
+  function relativeLiveTime(timestamp) {
+    const seconds = Math.max(
+      0,
+      Math.round((Date.now() - Number(timestamp || 0)) / 1000),
+    );
+    if (seconds < 2) return "刚刚";
+    if (seconds < 60) return `${seconds} 秒前`;
+    return `${Math.round(seconds / 60)} 分钟前`;
+  }
+  function promptTemporaryPort() {
+    if (!isDesktopHost())
+      throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
+    const previous = liveTempPort ?? readStoredLivePort();
+    const suggested = previous === LIVE_DEFAULT_PORT ? LIVE_DEFAULT_PORT + 1 : previous;
+    new Dialog({
+      id: "kasuga_live_temp_port",
+      title: "本窗口临时端口",
+      form: {
+        port: {
+          type: "number",
+          label: "端口（1024–65535，仅当前 Blockbench 窗口有效，不改全局默认设置）",
+          value: suggested,
+          min: 1024,
+          max: 65535,
+        },
+      },
+      onConfirm(result) {
+        const dialog = this;
+        Promise.resolve(applyLivePort(result.port, true)).then(() => {
+          try {
+            dialog.hide();
+          } catch {}
+          paintLivePanel();
+        });
+      },
+    }).show();
+  }
+  function manualSyncProject(project) {
+    const session = ensureLiveSession();
+    liveBatchMessage = null;
+    const result = session.manualSync(project);
+    if (result.ok) {
+      try {
+        Blockbench.showQuickMessage(`已同步 ${result.resource}`);
+      } catch {}
+    }
+    requestLivePanelPaint();
+    return result;
+  }
+  function appendLiveSyncPanel(root) {
+    if (!configPanel || !root) return;
+    const details = element("details", { className: "kasuga-live-sync" });
+    details.dataset.section = "live-sync";
+    details.append(element("summary", {}, "保存后同步到游戏"));
+    const service = element("div", { className: "kasuga-live-service" });
+    const statusLine = element("p", { className: "kasuga-live-status" });
+    statusLine.dataset.action = "live-service-status";
+    const commandLine = element("p", { className: "kasuga-live-command" });
+    commandLine.append(document.createTextNode("游戏内执行："));
+    const commandCode = element("code", { className: "kasuga-live-command-code" });
+    commandCode.dataset.action = "live-command";
+    const copyButton = element("button", { type: "button" }, "复制命令");
+    copyButton.dataset.action = "copy-live-command";
+    copyButton.onclick = () => panelGuard(() => copyLiveText(livePanelParts.command));
+    commandLine.append(commandCode, document.createTextNode(" "), copyButton);
+    const portRow = element("div", { className: "kasuga-row kasuga-live-port-row" });
+    const portInput = element("input", {
+      type: "number",
+      min: "1024",
+      max: "65535",
+      step: "1",
+    });
+    portInput.dataset.action = "live-port-input";
+    portInput.setAttribute("aria-label", "本机同步端口");
+    const applyButton = element("button", { type: "button" }, "应用端口");
+    applyButton.dataset.action = "apply-live-port";
+    applyButton.onclick = () =>
+      panelGuard(() => {
+        Promise.resolve(applyLivePort(portInput.value, false)).catch((error) => {
+          livePortMessage = String((error && error.message) || error);
+          paintLivePanel();
+        });
+      });
+    const tempButton = element("button", { type: "button" }, "本窗口临时端口…");
+    tempButton.dataset.action = "temp-live-port";
+    tempButton.onclick = () => panelGuard(() => promptTemporaryPort());
+    const restoreButton = element("button", { type: "button" }, "恢复全局端口");
+    restoreButton.dataset.action = "restore-live-port";
+    restoreButton.onclick = () =>
+      panelGuard(() => {
+        Promise.resolve(applyLivePort(readStoredLivePort(), false)).catch(
+          (error) => {
+            livePortMessage = String((error && error.message) || error);
+            paintLivePanel();
+          },
+        );
+      });
+    portRow.append(portInput, applyButton, tempButton, restoreButton);
+    const messageLine = element("p", { className: "kasuga-hint kasuga-live-message" });
+    service.append(statusLine, commandLine, portRow, messageLine);
+    const connections = element("div", { className: "kasuga-live-connections" });
+    const projects = element("div", { className: "kasuga-live-projects" });
+    details.append(service, connections, projects);
+    const advanced = element("details", { className: "kasuga-live-legacy" });
+    advanced.append(
+      element("summary", {}, "高级：旧手动同步模式（目录 / 资源 ID）"),
+    );
+    const legacyRow = element("div", { className: "kasuga-row" });
+    button("自动同步设置", configureSync, legacyRow, "sync-config");
+    button(
+      "立即同步当前工程（旧模式）",
+      () => {
+        if (!isDesktopHost())
+          throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
+        syncToGame(Project);
+        refreshConfig(true);
+      },
+      legacyRow,
+      "sync-now",
+    );
+    advanced.append(
+      legacyRow,
+      element(
+        "p",
+        { className: "kasuga-hint" },
+        "旧版手动选择资源包目录、资源 ID 与格式的兼容入口；新默认按工程文件名自动连接，不需要在这里填写。",
+      ),
+    );
+    details.append(advanced);
+    root.append(details);
+    livePanelParts = {
+      details,
+      service,
+      statusLine,
+      commandCode,
+      portInput,
+      applyButton,
+      tempButton,
+      restoreButton,
+      messageLine,
+      connections,
+      projects,
+      command: formatLiveStartCommand(readStoredLivePort()),
+    };
+    paintLivePanel();
+  }
+  function paintLivePanel() {
+    const parts = livePanelParts;
+    if (!parts || livePanelPainting) return;
+    if (!parts.details || !parts.details.isConnected) return;
+    livePanelPainting = true;
+    try {
+      const desktop = isDesktopHost();
+      parts.connections.replaceChildren();
+      parts.projects.replaceChildren();
+      if (!desktop) {
+        parts.statusLine.textContent =
+          "自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）。";
+        parts.statusLine.className = "kasuga-live-status";
+        parts.commandCode.textContent = "/lattice_models live start";
+        parts.command = "/lattice_models live start";
+        parts.portInput.disabled = true;
+        parts.applyButton.disabled = true;
+        parts.tempButton.style.display = "none";
+        parts.restoreButton.style.display = "none";
+        parts.messageLine.textContent = "";
+        return;
+      }
+      parts.portInput.disabled = false;
+      parts.applyButton.disabled = false;
+      const session = ensureLiveSession();
+      const view = session.getView();
+      const snapshot = liveServer
+        ? liveServer.getSnapshot()
+        : {
+            listening: false,
+            port: liveTempPort ?? readStoredLivePort(),
+            error: null,
+            connections: [],
+            activeConnectionId: null,
+          };
+      const error = snapshot.error;
+      let statusText;
+      if (error) statusText = error.message;
+      else if (snapshot.listening)
+        statusText = `本机自动同步服务：监听中 127.0.0.1:${snapshot.port}`;
+      else statusText = `本机自动同步服务：正在启动…（端口 ${snapshot.port}）`;
+      parts.statusLine.textContent = statusText;
+      parts.statusLine.className = error
+        ? "kasuga-live-status kasuga-error"
+        : "kasuga-live-status";
+      const displayPort = liveTempPort ?? readStoredLivePort();
+      const commandPort = snapshot.listening ? snapshot.port : displayPort;
+      const command =
+        error && error.command
+          ? error.command
+          : formatLiveStartCommand(commandPort, LIVE_DEFAULT_PORT);
+      parts.command = command;
+      parts.commandCode.textContent = command;
+      if (document.activeElement !== parts.portInput)
+        parts.portInput.value = String(displayPort);
+      parts.tempButton.style.display =
+        error && error.code === "EADDRINUSE" ? "" : "none";
+      parts.restoreButton.style.display = liveTempPort != null ? "" : "none";
+      let message = "";
+      if (livePortMessage) message = livePortMessage;
+      else if (liveTempPort != null)
+        message = `当前使用本窗口临时端口 ${liveTempPort}（不改全局默认 ${readStoredLivePort()}）；窗口关闭后恢复全局端口`;
+      else if (error && error.suggestion) message = error.suggestion;
+      parts.messageLine.textContent = message;
+      // Connections list
+      parts.connections.append(element("h4", {}, "已连接的游戏客户端"));
+      if (!snapshot.connections.length) {
+        parts.connections.append(
+          element(
+            "p",
+            { className: "kasuga-hint" },
+            `暂无客户端连接。请在单人本地世界执行游戏命令 ${command}。`,
+          ),
+        );
+      } else {
+        for (const conn of snapshot.connections) {
+          const row = element("div", {
+            className:
+              "kasuga-live-connection" + (conn.active ? " is-active" : ""),
+          });
+          row.dataset.connectionId = conn.connectionId;
+          row.dataset.action = "connection-row";
+          const title = element("div", { className: "kasuga-live-connection-title" });
+          title.append(
+            element("strong", {}, conn.label || "(未命名客户端)"),
+            document.createTextNode(conn.active ? " · 活动" : " · 非活动"),
+          );
+          row.append(title);
+          row.append(element("div", { className: "kasuga-hint" }, `gameDir：${conn.gameDir}`));
+          row.append(element("div", { className: "kasuga-hint" }, `packDir：${conn.packDir}`));
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-hint" },
+              `pid ${conn.pid} · 协议 ${conn.protocol} · 最近活动 ${relativeLiveTime(conn.lastSeen)} · ${conn.status}`,
+            ),
+          );
+          const report = conn.report || {};
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-hint" },
+              `游戏状态：${report.mounted ? "已挂载" : "未挂载"} · 已重载 ${report.completedReloads || 0} 次${report.lastError ? " · 错误：" + report.lastError : ""}`,
+            ),
+          );
+          if (conn.latticeVersion)
+            row.append(
+              element("div", { className: "kasuga-hint" }, `Lattice ${conn.latticeVersion}`),
+            );
+          if (!conn.active) {
+            const activeRow = element("div", { className: "kasuga-row" });
+            const activeButton = element("button", { type: "button" }, "设为活动");
+            activeButton.dataset.action = "set-active-connection";
+            activeButton.onclick = () =>
+              panelGuard(() => {
+                const result = liveServer
+                  ? liveServer.setActive(conn.connectionId)
+                  : { ok: false, message: "本机同步服务未启动" };
+                if (!result.ok)
+                  liveBatchMessage = result.message || "无法切换活动客户端";
+                else liveBatchMessage = null;
+                paintLivePanel();
+              });
+            activeRow.append(activeButton);
+            row.append(activeRow);
+          }
+          parts.connections.append(row);
+        }
+      }
+      // Projects section
+      parts.projects.append(element("h4", {}, "工程同步"));
+      const activeConn = snapshot.connections.find((conn) => conn.active) || null;
+      const targetText = !snapshot.connections.length
+        ? "当前写入目标：未连接游戏客户端"
+        : activeConn
+          ? `当前写入目标：${activeConn.label || "(未命名客户端)"}（${activeConn.packDir}）`
+          : "当前写入目标：未选择活动客户端（请在连接列表点击“设为活动”）";
+      const targetLine = element("p", { className: "kasuga-live-target" }, targetText);
+      targetLine.dataset.action = "live-write-target";
+      parts.projects.append(targetLine);
+      const projectTools = element("div", { className: "kasuga-row" });
+      const batchButton = element("button", { type: "button" }, "同步全部已启用工程");
+      batchButton.dataset.action = "batch-sync";
+      batchButton.onclick = () =>
+        panelGuard(() => {
+          const result = session.batchSync();
+          liveBatchMessage = result.error
+            ? result.error
+            : result.message ||
+              (result.ok
+                ? "已同步全部已启用工程"
+                : "部分工程同步失败，请查看各行提示");
+          if (result.ok && result.results.length) {
+            try {
+              Blockbench.showQuickMessage("已同步全部已启用工程");
+            } catch {}
+          }
+          paintLivePanel();
+        });
+      projectTools.append(batchButton);
+      parts.projects.append(projectTools);
+      if (liveBatchMessage)
+        parts.projects.append(
+          element(
+            "p",
+            { className: "kasuga-hint kasuga-live-batch-message" },
+            liveBatchMessage,
+          ),
+        );
+      if (!view.projects.length)
+        parts.projects.append(
+          element("p", { className: "kasuga-hint" }, "当前窗口没有打开的工程。"),
+        );
+      for (const item of view.projects) {
+        const project = item.project,
+          mapping = item.mapping,
+          runtime = item.runtime;
+        const row = element("div", { className: "kasuga-live-project" });
+        row.dataset.projectUuid =
+          (project && project.uuid != null && project.uuid) || "";
+        row.dataset.savePath = (project && project.save_path) || "";
+        const displayName =
+          (project &&
+            (typeof project.getDisplayName === "function"
+              ? project.getDisplayName(false)
+              : project.name)) ||
+          "未命名工程";
+        const savePath = (project && project.save_path) || "";
+        const parent = savePath ? liveDirname(savePath) : "";
+        row.append(
+          element("div", { className: "kasuga-live-project-title" }, displayName),
+        );
+        row.append(
+          element(
+            "div",
+            {
+              className: "kasuga-hint",
+              title: savePath,
+            },
+            savePath
+              ? `保存路径：${parent || "/"} / ${liveBasename(savePath)}`
+              : "保存路径：（尚未保存）",
+          ),
+        );
+        if (mapping.ok && mapping.slug && !mapping.conflict) {
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-hint" },
+              `映射资源：${mapping.resource}`,
+            ),
+          );
+          row.append(
+            element("div", { className: "kasuga-hint" }, `预览命令：${mapping.command}`),
+          );
+        } else if (mapping.slug) {
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-hint" },
+              `映射资源：${mapping.resource || mapping.slug}（冲突）`,
+            ),
+          );
+        }
+        if (mapping.warning)
+          row.append(
+            element("div", { className: "kasuga-hint" }, mapping.warning),
+          );
+        if (mapping.error)
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-error kasuga-live-project-error" },
+              mapping.error,
+            ),
+          );
+        if (runtime.error && runtime.error !== mapping.error)
+          row.append(
+            element(
+              "div",
+              { className: "kasuga-error kasuga-live-project-error" },
+              runtime.error,
+            ),
+          );
+        const controls = element("div", { className: "kasuga-row" });
+        const syncButton = element(
+          "button",
+          { type: "button" },
+          runtime.busy ? "同步中…" : "立即同步",
+        );
+        syncButton.dataset.action = "sync-project";
+        syncButton.disabled = !!runtime.busy;
+        syncButton.onclick = () =>
+          panelGuard(() => {
+            manualSyncProject(project);
+            paintLivePanel();
+          });
+        const autoLabel = element("label", { className: "kasuga-live-auto" });
+        const autoInput = element("input", {
+          type: "checkbox",
+          checked: !!runtime.auto,
+        });
+        autoInput.dataset.action = "toggle-auto-sync";
+        autoInput.onchange = () =>
+          panelGuard(() => {
+            session.setAuto(project, autoInput.checked);
+            paintLivePanel();
+          });
+        autoLabel.append(autoInput, document.createTextNode(" 开启自动同步"));
+        controls.append(syncButton, autoLabel);
+        row.append(controls);
+        const status = element(
+          "div",
+          { className: "kasuga-live-project-status" },
+          runtime.status,
+        );
+        status.dataset.action = "project-status";
+        row.append(status);
+        parts.projects.append(row);
+      }
+    } finally {
+      livePanelPainting = false;
+    }
+  }
   function configureSync() {
     if (!isApp) throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
     const project = Project,
@@ -5444,13 +7962,13 @@
       config = syncConfigs.get(project);
     if (key && config) localStorage.setItem(key, JSON.stringify(config));
   }
-  function restoreSync() {
-    if (!Project || syncConfigs.has(Project) || !isApp) return;
-    const key = syncKey(Project);
+  function restoreSync(project = Project) {
+    if (!project || syncConfigs.has(project) || !isApp) return;
+    const key = syncKey(project);
     if (!key) return;
     try {
       const config = JSON.parse(localStorage.getItem(key) || "null");
-      if (config) syncConfigs.set(Project, config);
+      if (config) syncConfigs.set(project, config);
     } catch (error) {
       console.warn("[Lattice] Invalid local sync settings", error);
     }
@@ -5497,6 +8015,19 @@
       #panel_kasuga_components .kasuga-label input {margin-right:6px}
       #panel_kasuga_components .kasuga-status {color:var(--color-accent);padding:6px 0;white-space:normal}
       #panel_kasuga_components .kasuga-hint {font-size:11px;opacity:.72;white-space:normal}
+      #panel_kasuga_components .kasuga-error {color:var(--color-error, #d33);font-size:11px;white-space:normal}
+      #panel_kasuga_components .kasuga-live-sync h4 {margin:8px 0 4px;font-size:12px}
+      #panel_kasuga_components .kasuga-live-status {font-size:12px;padding:3px 0;white-space:normal}
+      #panel_kasuga_components .kasuga-live-command {font-size:11px;margin:3px 0;white-space:normal}
+      #panel_kasuga_components .kasuga-live-command-code {user-select:all;padding:1px 4px;border:1px solid var(--color-border);border-radius:2px}
+      #panel_kasuga_components .kasuga-live-port-row input {width:90px;flex:none}
+      #panel_kasuga_components .kasuga-live-connection, #panel_kasuga_components .kasuga-live-project {border:1px solid var(--color-border);border-radius:3px;padding:5px;margin:5px 0}
+      #panel_kasuga_components .kasuga-live-connection.is-active {border-color:var(--color-accent)}
+      #panel_kasuga_components .kasuga-live-connection-title, #panel_kasuga_components .kasuga-live-project-title {font-size:12px;margin-bottom:2px}
+      #panel_kasuga_components .kasuga-live-auto {display:inline-flex;align-items:center;gap:3px;font-size:11px;margin:0;cursor:pointer}
+      #panel_kasuga_components .kasuga-live-auto input {width:auto;flex:none;margin:0}
+      #panel_kasuga_components .kasuga-live-project-status {font-size:11px;font-weight:600;margin-top:2px}
+      #panel_kasuga_components .kasuga-live-target {font-size:11px;margin:3px 0;white-space:normal}
       #panel_kasuga_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
       #panel_kasuga_components summary {cursor:pointer;font-size:12px;padding:4px 0}
       #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
@@ -5631,25 +8162,111 @@
         }
       });
     for (const event of ["unselect_project", "close_project"])
-      listen(Blockbench, event, () => {
+      listen(Blockbench, event, (payload) => {
         picking = null;
         endDrag(false);
         disposeEditor();
         selectionKey = "";
+        if (event === "close_project" && payload && payload.project && liveSession) {
+          try {
+            liveSession.closeProject(payload.project);
+          } catch {}
+        }
+        requestLivePanelPaint();
       });
+    const pendingSaveProjects = new Map();
     for (const codec of [
       Codecs.project,
       Codecs.java_block,
       Codecs.bedrock,
     ].filter(Boolean)) {
+      const oldCompile = codec.compile;
+      if (typeof oldCompile === "function") {
+        const wrappedCompile = function (...args) {
+          pendingSaveProjects.set(codec, Project);
+          return oldCompile.apply(this, args);
+        };
+        codec.compile = wrappedCompile;
+        configDisposers.push(() => {
+          if (codec.compile === wrappedCompile) codec.compile = oldCompile;
+        });
+      }
+      const oldWrite = codec.write;
+      if (typeof oldWrite === "function") {
+        const wrappedWrite = function (...args) {
+          pendingSaveProjects.set(codec, Project);
+          return oldWrite.apply(this, args);
+        };
+        codec.write = wrappedWrite;
+        configDisposers.push(() => {
+          if (codec.write === wrappedWrite) codec.write = oldWrite;
+        });
+      }
       const old = codec.afterSave;
       const wrapped = function (...args) {
-        const result = old.apply(this, args),
-          project = Project;
-        restoreSync();
-        persistSync(project);
-        if (syncConfigs.get(project)?.enabled)
+        const path = args[0],
+          captured = pendingSaveProjects.get(codec);
+        // The host afterSave callback writes to the global Project; when an async
+        // save finishes after switching tabs, preserve the real active project.
+        const globalBefore =
+          captured && Project && captured !== Project
+            ? {
+                save_path: Project.save_path,
+                export_path: Project.export_path,
+                export_codec: Project.export_codec,
+                name: Project.name,
+                saved: Project.saved,
+              }
+            : null;
+        const result = old.apply(this, args);
+        if (globalBefore) {
+          try {
+            Object.assign(Project, globalBefore);
+          } catch {}
+        }
+        let project = null;
+        if (captured && getOpenProjects().includes(captured)) project = captured;
+        if (!project && path)
+          project =
+            getOpenProjects().find(
+              (item) =>
+                item && (item.save_path === path || item.export_path === path),
+            ) || null;
+        if (!project) project = captured || null;
+        const projectFileSave =
+          codec === Codecs.project ||
+          (typeof path === "string" && /\.bbmodel$/i.test(path));
+        if (captured && captured !== Project && path && projectFileSave) {
+          // Keep the captured project carrying the freshly saved path for our sync logic.
+          try {
+            if (codec === Codecs.project) captured.save_path = path;
+            else {
+              captured.export_path = path;
+              captured.export_codec = codec.id;
+            }
+            captured.name = liveBasename(path).replace(/\.\w+$/, "");
+            captured.saved = true;
+          } catch {}
+        }
+        if (project) {
+          restoreSync(project);
+          persistSync(project);
+        }
+        const session = ensureLiveSession();
+        const autoEnabled = !!(project && session && session.isAuto(project));
+        if (project && autoEnabled && projectFileSave)
+          guarded(() => {
+            session.onSaved({ project, path });
+          })();
+        if (
+          project &&
+          project === Project &&
+          syncConfigs.get(project)?.enabled &&
+          !autoEnabled
+        )
           guarded(() => syncToGame(project))();
+        pendingSaveProjects.delete(codec);
+        requestLivePanelPaint();
         return result;
       };
       codec.afterSave = wrapped;
@@ -5657,6 +8274,23 @@
         if (codec.afterSave === wrapped) codec.afterSave = old;
       });
     }
+    if (livePanelTimer) clearInterval(livePanelTimer);
+    livePanelTimer = setInterval(() => {
+      if (livePanelParts && livePanelParts.details && livePanelParts.details.isConnected) {
+        if (isDesktopHost() && liveSession) {
+          try {
+            liveSession.refresh();
+          } catch {}
+        }
+        paintLivePanel();
+      }
+    }, 1000);
+    configDisposers.push(() => {
+      if (livePanelTimer) {
+        clearInterval(livePanelTimer);
+        livePanelTimer = null;
+      }
+    });
     refreshConfig(true);
   }
   let lightDialog;
@@ -6504,6 +9138,7 @@
         }),
         new Property(Locator, "object", "lattice_light", {default: () => ({})}),
       );
+      startLiveSyncService();
       installConfigUI();
       listen(Blockbench, "create_undo_save", ({save,aspects}) => {
         if (aspects.lattice_metadata) {
@@ -6645,9 +9280,16 @@
         get preview() {
           return preview;
         },
+        get liveSession() {
+          return liveSession;
+        },
+        get liveServer() {
+          return liveServer;
+        },
       };
     },
     onunload() {
+      stopLiveSyncService();
       disposeCoordinateToolbars();
       destroyLibIkUI();
       disposeLibIkBar();

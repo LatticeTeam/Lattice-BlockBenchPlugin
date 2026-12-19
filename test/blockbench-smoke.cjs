@@ -359,6 +359,60 @@ const assert = require("node:assert/strict");
         oldMarker !== files.get("/preview-pack/.lattice-sync.json"),
         "save hook did not advance generation",
       );
+      // New default per-project panel: every ModelProject.all row, conflict UI,
+      // runtime-only auto toggle and close/reopen reset.
+      Project.save_path = "/preview-author.bbmodel";
+      Project.saved = true;
+      const duplicate = new ModelProject({ format: Formats.bedrock });
+      duplicate.name = "preview-author";
+      duplicate.save_path = "/other/preview-author.bbmodel";
+      duplicate.saved = true;
+      KasugaModelComponents.refreshConfig(true);
+      const liveDetails = panel.node.querySelector('details[data-section="live-sync"]');
+      check(liveDetails, "live sync panel missing");
+      let liveRows = [...panel.node.querySelectorAll(".kasuga-live-project")];
+      check(
+        liveRows.some((row) => row.dataset.savePath === "/preview-author.bbmodel") &&
+          liveRows.some((row) => row.dataset.savePath === "/other/preview-author.bbmodel"),
+        "panel must list every open project and distinguish same names by save path",
+      );
+      check(
+        liveRows
+          .filter((row) => row.dataset.savePath.includes("preview-author.bbmodel"))
+          .every((row) => /冲突/.test(row.textContent)),
+        "duplicate mapped resource names must mark all conflicts",
+      );
+      const dupRow = liveRows.find((row) => row.dataset.projectUuid === duplicate.uuid);
+      const autoBox = dupRow.querySelector('[data-action="toggle-auto-sync"]');
+      check(autoBox && !autoBox.checked, "auto sync must default to off");
+      const keysBefore = Object.keys(localStorage).sort();
+      autoBox.checked = true;
+      autoBox.dispatchEvent(new Event("change"));
+      check(
+        JSON.stringify(Object.keys(localStorage).sort()) === JSON.stringify(keysBefore),
+        "per-project auto sync state must not be persisted",
+      );
+      liveRows = [...panel.node.querySelectorAll(".kasuga-live-project")];
+      check(
+        liveRows.find((row) => row.dataset.projectUuid === duplicate.uuid).querySelector('[data-action="project-status"]').textContent === "自动同步中",
+        "checking auto sync must transition to armed status",
+      );
+      ModelProject.all.splice(ModelProject.all.indexOf(duplicate), 1);
+      Blockbench.dispatchEvent("close_project", { project: duplicate });
+      ModelProject.all.push(duplicate);
+      KasugaModelComponents.refreshConfig(true);
+      const reopenedRow = [...panel.node.querySelectorAll(".kasuga-live-project")].find(
+        (row) => row.dataset.projectUuid === duplicate.uuid,
+      );
+      check(
+        reopenedRow &&
+          !reopenedRow.querySelector('[data-action="toggle-auto-sync"]').checked &&
+          reopenedRow.querySelector('[data-action="project-status"]').textContent === "未同步",
+        "closing and reopening a project must reset runtime sync state",
+      );
+      ModelProject.all.splice(ModelProject.all.indexOf(duplicate), 1);
+      Blockbench.dispatchEvent("close_project", { project: duplicate });
+      KasugaModelComponents.refreshConfig(true);
       window.require = originalRequire;
       window.isApp = originalIsApp;
       window.addRecentProject = oldAddRecent;
