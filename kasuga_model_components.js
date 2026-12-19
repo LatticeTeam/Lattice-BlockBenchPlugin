@@ -1636,6 +1636,53 @@
     const blue = temperature >= 66 ? 255 : temperature <= 19 ? 0 : 138.5177312231 * Math.log(temperature - 10) - 305.0447927307;
     return "#" + [red, green, blue].map(value => Math.round(Math.max(0, Math.min(255, value))).toString(16).padStart(2, "0")).join("");
   }
+  // Mirrors the simplified Blockbench preview geometry for every supported light type.
+  function lightPreviewShape(light = {}) {
+    const type = light.type ?? "point",
+      range = light.range ?? 256;
+    if (type === "area")
+      return {
+        kind: "area",
+        width: light.width ?? 16,
+        height: light.height ?? 16,
+        twoSided: !!light.two_sided,
+        range,
+        length: 0,
+        innerAngle: 0,
+        outerAngle: 0,
+        innerRadians: 0,
+        outerRadians: 0,
+        innerRadius: 0,
+        outerRadius: 0,
+        penumbra: 0,
+      };
+    if (type === "spot") {
+      const innerAngle = Math.max(0, Math.min(90, light.inner_angle ?? 15)),
+        outerAngle = Math.max(0, Math.min(90, light.outer_angle ?? 25)),
+        innerRadians = (innerAngle * Math.PI) / 180,
+        outerRadians = (outerAngle * Math.PI) / 180,
+        penumbra =
+          outerAngle > 0
+            ? Math.max(0, Math.min(1, (outerAngle - innerAngle) / outerAngle))
+            : 0;
+      return {
+        kind: "spot",
+        range,
+        length: range,
+        innerAngle,
+        outerAngle,
+        innerRadians,
+        outerRadians,
+        innerRadius: range * Math.tan(innerRadians),
+        outerRadius: range * Math.tan(outerRadians),
+        penumbra,
+        shadows: light.shadows !== false,
+      };
+    }
+    if (type === "volumetric")
+      return { kind: "volumetric", range, length: 0 };
+    return { kind: "point", range, length: 0 };
+  }
   function validate(data) {
     if (!data || data.version !== 1)
       throw Error("lattice.version: only version 1 is editable");
@@ -1816,17 +1863,43 @@
     }
     if (data.lights !== undefined && !Array.isArray(data.lights)) throw Error("lights: array required");
     for (const light of data.lights || []) {
-      if (!light.id || ids.has(light.id)) throw Error("lights: duplicate/empty id");
+      if (!light || typeof light !== "object" || Array.isArray(light))
+        throw Error("lights: object required");
+      if (
+        !light.id ||
+        (typeof light.id === "string" && !light.id.trim()) ||
+        ids.has(light.id)
+      )
+        throw Error("lights: duplicate/empty id");
       ids.add(light.id);
       if (light.bone != null) ref(light.bone, "light.bone");
-      vector(light.position, "light.position");
-      vector(light.rotation, "light.rotation");
-      if (!["point", "area", "volumetric"].includes(light.type ?? "point")) throw Error("light.type");
+      vector(light.position ?? [0, 0, 0], "light.position");
+      vector(light.rotation ?? [0, 0, 0], "light.rotation");
+      const type = light.type ?? "point";
+      if (!["point", "area", "volumetric", "spot"].includes(type)) throw Error("light.type");
+      if (light.enabled !== undefined && typeof light.enabled !== "boolean")
+        throw Error("light.enabled: 需要布尔值");
+      if (light.two_sided !== undefined && typeof light.two_sided !== "boolean")
+        throw Error("light.two_sided: 需要布尔值");
+      if (light.shadows !== undefined && typeof light.shadows !== "boolean")
+        throw Error("light.shadows: 需要布尔值");
       if (!/^#[0-9a-f]{6}$/i.test(light.color ?? "#ffffff")) throw Error("light.color: hex RGB");
       finite(light.intensity ?? 4, "light.intensity", 0, 1e6);
       finite(light.range ?? 256, "light.range", .001, 1e6);
-      finite(light.width ?? 16, "light.width", .001, 1e6);
-      finite(light.height ?? 16, "light.height", .001, 1e6);
+      if (type === "area") {
+        finite(light.width ?? 16, "light.width", .001, 1e6);
+        finite(light.height ?? 16, "light.height", .001, 1e6);
+      }
+      if (type === "spot") {
+        const inner = light.inner_angle ?? 15,
+          outer = light.outer_angle ?? 25;
+        finite(inner, "light.inner_angle", 0, 90);
+        finite(outer, "light.outer_angle", 0, 90);
+        if (!(outer > 0 && outer < 90))
+          throw Error("light.outer_angle: 聚光外半角须大于 0 且小于 90");
+        if (inner > outer)
+          throw Error("light.inner_angle: 聚光内半角不能超过外半角");
+      }
       finite(light.density ?? .08, "light.density", 0, 100);
       finite(light.anisotropy ?? 0, "light.anisotropy", -.9, .9);
       if (light.temperature !== undefined) finite(light.temperature, "light.temperature", 1000, 40000);
@@ -2540,7 +2613,7 @@
       normPackDir = pathModule.resolve(packDir),
       expected = pathModule.resolve(normGameDir, "resourcepacks", "lattice_live");
     if (normPackDir !== expected)
-      return invalid("packDir 必须等于 gameDir/resourcepacks/lattice_live");
+      return invalid("packDir 必须位于 gameDir/resourcepacks/lattice_live");
     let gameStat, packStat, realGameDir, realPackDir;
     try {
       gameStat = fileSystem.statSync(normGameDir);
@@ -2830,7 +2903,7 @@
           addEvent(previous, {
             type: "detach",
             reason: "switched",
-            message: "已切换到另一个游戏客户端",
+            message: "与 Blockbench 的自动同步已断开（已切换到另一个游戏客户端）",
             label: target.label || "",
           });
       }
@@ -3347,7 +3420,7 @@
         addEvent(conn, {
           type: "detach",
           reason: "plugin-closed",
-          message: "Blockbench 已关闭",
+          message: "与 Blockbench 的自动同步已断开（Blockbench 已关闭）",
         });
         wake(conn);
       }
@@ -4040,6 +4113,7 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
+    lightPreviewShape,
     createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
     appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
@@ -4256,8 +4330,8 @@
     for (const light of data.lights || []) {
       const parent = mapping.get(light.bone);
       let node = locatorList().find((entry) => entry.uuid === light.id);
-      if (!node) node = new Locator({name: light.name || "light", position: add(light.position, parent?.origin ?? [0, 0, 0]),
-        rotation: light.rotation}, light.id).addTo(parent || "root").init();
+      if (!node) node = new Locator({name: light.name || "light", position: add(light.position ?? [0, 0, 0], parent?.origin ?? [0, 0, 0]),
+        rotation: light.rotation ?? [0, 0, 0]}, light.id).addTo(parent || "root").init();
       node.lattice_light = clone(light);
     }
     Canvas.updateAll();
@@ -8303,28 +8377,69 @@
     const light = node.lattice_light;
     const colorpicker = new ColorPicker({id: "kasuga_light_color", name: "光源颜色", private: true, palette: true, value: light.color ?? "#ffffff"});
     colorpicker.jq.spectrum("option", "showAlpha", false);
+    const typeIs = (type) => (form) => (form?.type ?? "point") === type;
+    const isArea = typeIs("area"),
+      isSpot = typeIs("spot"),
+      isMedium = (form) => ["volumetric", "spot"].includes(form?.type ?? "point");
     lightDialog = new Dialog({
       id: "kasuga_light", title: `光源 · ${node.name}`,
       form: {
         enabled: {label: "启用", type: "checkbox", value: light.enabled !== false},
-        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光"}, value: light.type ?? "point"},
+        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光", spot: "聚光灯"}, value: light.type ?? "point"},
         color: {label: "颜色 / HEX", type: "color", colorpicker, value: light.color ?? "#ffffff"},
         use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: light.temperature !== undefined},
-        temperature: {label: "色温（K）", type: "number", value: light.temperature ?? 6500, min: 1000, max: 40000},
+        temperature: {label: "色温（K）", type: "number", value: light.temperature ?? 6500, min: 1000, max: 40000, condition: (form) => !!form?.use_temperature},
         intensity: {label: "强度", type: "number", value: light.intensity ?? 4, min: 0, max: 1e6},
         range: {label: "作用半径（像素，16 = 1 方块）", type: "number", value: light.range ?? 256, min: .001, max: 1e6},
-        width: {label: "面光宽度（像素）", type: "number", value: light.width ?? 16, min: .001, max: 1e6},
-        height: {label: "面光高度（像素）", type: "number", value: light.height ?? 16, min: .001, max: 1e6},
-        two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: !!light.two_sided},
-        density: {label: "体积介质密度（每方块）", type: "number", value: light.density ?? .08, min: 0, max: 100},
-        anisotropy: {label: "体积散射各向异性", type: "number", value: light.anisotropy ?? 0, min: -.9, max: .9},
+        width: {label: "面光宽度（像素）", type: "number", value: light.width ?? 16, min: .001, max: 1e6, condition: isArea},
+        height: {label: "面光高度（像素）", type: "number", value: light.height ?? 16, min: .001, max: 1e6, condition: isArea},
+        two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: !!light.two_sided, condition: isArea},
+        inner_angle: {label: "聚光内半角 / °（0–外半角，默认 15）", type: "number", value: light.inner_angle ?? 15, min: 0, max: 90, condition: isSpot},
+        outer_angle: {label: "聚光外半角 / °（>0 且 <90，默认 25）", type: "number", value: light.outer_angle ?? 25, min: 0, max: 90, condition: isSpot},
+        shadows: {label: "聚光灯投射模型阴影（默认开启，零旋转朝局部 +Z）", type: "checkbox", value: light.shadows !== false, condition: isSpot},
+        density: {label: "介质密度（每方块，体积光 / 聚光）", type: "number", value: light.density ?? .08, min: 0, max: 100, condition: isMedium},
+        anisotropy: {label: "介质散射各向异性（体积光 / 聚光）", type: "number", value: light.anisotropy ?? 0, min: -.9, max: .9, condition: isMedium},
       },
       onConfirm(result) {
         guarded(() => {
-          const {use_temperature, ...values} = result;
-          values.color = typeof values.color === "string" ? values.color : values.color.toHexString();
-          const next = {...light, ...values};
-          if (!use_temperature) delete next.temperature;
+          const {use_temperature, ...values} = result,
+            type = values.type ?? light.type ?? "point",
+            color = typeof values.color === "string" ? values.color : values.color.toHexString();
+          const next = {
+            ...light,
+            enabled: !!values.enabled,
+            type,
+            color,
+            intensity: values.intensity,
+            range: values.range,
+          };
+          if (use_temperature) next.temperature = values.temperature;
+          else delete next.temperature;
+          if (type === "area") {
+            next.width = values.width;
+            next.height = values.height;
+            next.two_sided = !!values.two_sided;
+          } else {
+            delete next.width;
+            delete next.height;
+            delete next.two_sided;
+          }
+          if (type === "volumetric" || type === "spot") {
+            next.density = values.density;
+            next.anisotropy = values.anisotropy;
+          } else {
+            delete next.density;
+            delete next.anisotropy;
+          }
+          if (type === "spot") {
+            next.inner_angle = values.inner_angle;
+            next.outer_angle = values.outer_angle;
+            next.shadows = !!values.shadows;
+          } else {
+            delete next.inner_angle;
+            delete next.outer_angle;
+            delete next.shadows;
+          }
           saveNode(node, "lattice_light", next, "编辑 Lattice 光源");
           this.hide();
         })();
@@ -8661,10 +8776,35 @@
       const node = locatorList().find((entry) => entry.uuid === light.id);
       const color = lightTint(light);
       const object = new THREE.Group();
-      const geometry = light.type === "area" ? new THREE.PlaneGeometry(light.width ?? 16, light.height ?? 16)
-        : new THREE.SphereGeometry(light.type === "volumetric" ? light.range ?? 256 : 2, 16, 10);
-      object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .6, depthWrite: false})));
-      object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
+      const shape = lightPreviewShape(light);
+      let geometry;
+      if (shape.kind === "area")
+        geometry = new THREE.PlaneGeometry(shape.width, shape.height);
+      else if (shape.kind === "volumetric")
+        geometry = new THREE.SphereGeometry(shape.range, 16, 10);
+      else if (shape.kind === "spot") {
+        geometry = new THREE.ConeGeometry(Math.max(.001, shape.outerRadius), shape.length, 24, 1, true);
+        geometry.translate(0, -shape.length / 2, 0);
+        geometry.rotateX(-Math.PI / 2);
+      } else geometry = new THREE.SphereGeometry(2, 16, 10);
+      const markerMaterial = {color, wireframe: true, transparent: true, opacity: .6, depthWrite: false};
+      if ((shape.kind === "area" && shape.twoSided) || shape.kind === "spot")
+        markerMaterial.side = THREE.DoubleSide;
+      object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial(markerMaterial)));
+      if (shape.kind === "spot") {
+        const spotLight = new THREE.SpotLight(color, light.intensity ?? 4, shape.range, shape.outerRadians, shape.penumbra, 2);
+        spotLight.position.set(0, 0, 0);
+        spotLight.target.position.set(0, 0, 1);
+        object.add(spotLight, spotLight.target);
+        if (shape.innerAngle > 0) {
+          const innerGeometry = new THREE.ConeGeometry(Math.max(.001, shape.innerRadius), shape.length, 24, 1, true);
+          innerGeometry.translate(0, -shape.length / 2, 0);
+          innerGeometry.rotateX(-Math.PI / 2);
+          object.add(new THREE.Mesh(innerGeometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .35, depthWrite: false, side: THREE.DoubleSide})));
+        }
+      } else {
+        object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
+      }
       object.visible = light.enabled !== false;
       object.name = "Lattice light: " + light.id;
       overlay.add(object);

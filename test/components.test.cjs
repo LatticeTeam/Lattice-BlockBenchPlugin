@@ -5,6 +5,7 @@ require("./ik-authoring.test.cjs");
 require("./ik-preview.test.cjs");
 require("./ik-gizmo.test.cjs");
 require("./live-sync.test.cjs");
+require("./lights-schema.test.cjs");
 const rig = () => ({
   version: 1,
   bones: [

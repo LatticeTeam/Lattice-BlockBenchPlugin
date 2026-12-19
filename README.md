@@ -73,7 +73,7 @@ bbmodel 同时保存 unhandled_root_fields.lattice 同源备份，打开时优�
 
 ## 当前预览范围
 
-光源随 Locator 和父骨骼运动，数据作为可选 `lattice.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。
+光源随 Locator 和父骨骼运动，数据作为可选 `lattice.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。类型支持 `point`、`area`、`volumetric` 和 `spot`（聚光灯零旋转朝局部 +Z，`inner_angle` / `outer_angle` 为内外半角，默认 15° / 25°，要求 0 ≤ 内半角 ≤ 外半角、0 < 外半角 < 90°；`shadows: false` 可关闭聚光阴影，默认开启）。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。编辑器预览用简化线框和 Three.js 灯光表示点/面/体积/聚光朝向、锥角与范围，不模拟游戏内的真实阴影和体积散射。
 
 编辑器预览用颜色标记、面板/介质轮廓和 Three.js 点光展示摆放，不复刻游戏的矩形积分、体积散射或阴影。最终照明使用 Lattice 的资源 shader；色温预览与游戏采用相同近似拟合。
 

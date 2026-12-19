@@ -394,7 +394,7 @@ test("multi-connection switching sends detach/active, promotes on disconnect and
     const detach = aEvents.body.events.find((event) => event.type === "detach");
     assert.ok(detach, JSON.stringify(aEvents.body));
     assert.equal(detach.reason, "switched");
-    assert.equal(detach.message, "已切换到另一个游戏客户端");
+    assert.equal(detach.message, "与 Blockbench 的自动同步已断开（已切换到另一个游戏客户端）");
     assert.equal(detach.label, "B");
 
     const bEvents = await liveRequest(
@@ -435,7 +435,7 @@ test("multi-connection switching sends detach/active, promotes on disconnect and
     const closed = stopEvents.body.events.find((event) => event.type === "detach");
     assert.ok(closed);
     assert.equal(closed.reason, "plugin-closed");
-    assert.equal(closed.message, "Blockbench 已关闭");
+    assert.equal(closed.message, "与 Blockbench 的自动同步已断开（Blockbench 已关闭）");
     await stopPromise;
     assert.equal(server.listening, false);
     assert.equal(server.getConnections().length, 0);
