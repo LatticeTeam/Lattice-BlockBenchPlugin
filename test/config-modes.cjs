@@ -4,9 +4,9 @@ const fs = require("node:fs"),
   path = require("node:path"),
   assert = require("node:assert/strict");
 const output =
-  process.env.KASUGA_CONFIG_OUTPUT ||
+  process.env.LATTICE_CONFIG_OUTPUT ||
   path.resolve("build/reports/model-components/config-modes");
-const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
+const fixtureRoot = process.env.LATTICE_PRIVATE_MODELS;
 (async () => {
   fs.mkdirSync(output, { recursive: true });
   const browser = await chromium.launch({
@@ -29,10 +29,10 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
   let cdp;
   const caption = async (text) =>
     page.evaluate((text) => {
-      let node = document.getElementById("kasuga-demo-caption");
+      let node = document.getElementById("lattice-demo-caption");
       if (!node) {
         node = document.createElement("div");
-        node.id = "kasuga-demo-caption";
+        node.id = "lattice-demo-caption";
         Object.assign(node.style, {
           position: "fixed",
           left: "335px",
@@ -54,7 +54,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
     page.evaluate(
       ({ kind, name, axis }) => {
         Preview.selected.render();
-        const editor = KasugaModelComponents.editor;
+        const editor = LatticeModelComponents.editor;
         const object =
           kind === "handle"
             ? editor.handles.find(
@@ -96,14 +96,14 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       async (content) =>
         new Plugin().loadFromFile(
           {
-            path: "kasuga_model_components.js",
-            name: "kasuga_model_components.js",
+            path: "lattice_model_components.js",
+            name: "lattice_model_components.js",
             content,
           },
           true,
         ),
       fs.readFileSync(
-        path.join(__dirname, "../kasuga_model_components.js"),
+        path.join(__dirname, "../lattice_model_components.js"),
         "utf8",
       ),
     );
@@ -165,14 +165,14 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
               (g) => g.name === (qj ? "pianxingan" : df ? "dainji" : "tip"),
             ) || Group.all[0]
           ).select();
-          BarItems.kasuga_ik.click();
+          LatticeModelComponents.enterConfigMode("ik");
         },
         { model, filename },
       );
       await page.waitForTimeout(650);
       await caption(`${filename} · IK 配置模式：水滴钝端为根，尖端为尾`);
       const shape = await page.evaluate(() => {
-        const handles = KasugaModelComponents.editor.bones;
+        const handles = LatticeModelComponents.editor.bones;
         if (!handles.length) throw Error("No directional bone handles");
         return handles.every((handle) => {
           const attribute = handle.geometry.getAttribute("position");
@@ -216,12 +216,12 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
         Group.all.find((g) => g.name === names[0]).select();
         Group.all.find((g) => g.name === names[1]).multiSelect();
         updateSelection();
-        BarItems.kasuga_physics.click();
+        BarItems.lattice_physics.click();
       }, filename);
       const mass = page.locator('[data-field="mass"] input[type="number"]');
       await mass.fill("2");
       await page.locator('[data-action="apply"]').click();
-      assert.equal(await page.evaluate(() => Modes.id), "kasuga_physics_mode");
+      assert.equal(await page.evaluate(() => Modes.id), "lattice_physics_mode");
       const before = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
           g.lattice_components.physics.position.slice(),
@@ -253,7 +253,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
         before,
       );
       await page.evaluate(() =>
-        KasugaModelComponents.enterConfigMode("physics"),
+        LatticeModelComponents.enterConfigMode("physics"),
       );
       if (!fixtureRoot) {
         await dragHandle(1, 0, -70);
@@ -263,7 +263,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
         assert.ok(ratio > 1.6 && ratio < 2.5,
           `doubling the mouse distance must scale the movement, got ${ratio}`);
         await page.evaluate(() => Undo.undo());
-        await page.evaluate(() => KasugaModelComponents.enterConfigMode("physics"));
+        await page.evaluate(() => LatticeModelComponents.enterConfigMode("physics"));
       }
       const cancelledStart = await page.evaluate(() =>
         Group.multi_selected.map((g) =>
@@ -309,12 +309,18 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
       });
       if (!results.includes(result)) results.push(result);
     }
-    await caption("粒子颜色：调色板选色，也可以输入 HEX 精确值");
+    await caption("粒子颜色：元素面板调色板选色，也可以输入 HEX 精确值");
     await page.evaluate(() => {
       Group.all.find((g) => g.name === "jiati")?.select();
-      BarItems.kasuga_add_emitter.click();
+      Modes.options.edit.select();
+      BarItems.lattice_add_emitter.click();
+      Panels.transform.selectTab(Panels.element);
     });
-    await page.locator("#kasuga_emitter .form_bar_color .sp-replacer").click();
+    await page.waitForTimeout(150);
+    const emitterFields = page.locator(
+      "#panel_element .form_bar_locator__lattice_emitter",
+    );
+    await emitterFields.locator(".sp-replacer").click();
     await page.waitForTimeout(500);
     await page.screenshot({ path: path.join(output, "particle-palette.png") });
     const palette = page.locator(".sp-container:visible");
@@ -340,9 +346,6 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
     await palette.locator(".sp-input").fill("#22aaff");
     await palette.locator(".sp-input").dispatchEvent("change");
     await palette.locator(".sp-choose").click();
-    await page.evaluate(() => {
-      Dialog.open.confirm();
-    });
     assert.equal(
       await page.evaluate(
         () => Locator.selected[0].lattice_emitter.particle.color,
@@ -362,7 +365,7 @@ const fixtureRoot = process.env.KASUGA_PRIVATE_MODELS;
     console.error(
       await page.evaluate(() => ({
         mode: Modes.id,
-        status: KasugaModelComponents?.configPanel?.node.textContent.slice(
+        status: LatticeModelComponents?.configPanel?.node.textContent.slice(
           0,
           700,
         ),

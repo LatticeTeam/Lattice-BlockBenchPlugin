@@ -1626,7 +1626,7 @@
     }
     return clone(ik);
   }
-  // Same artistic temperature fit as Kasuga's LightColor (Tanner Helland, 2012).
+  // Same artistic temperature fit as Lattice's LightColor (Tanner Helland, 2012).
   function lightTint(light) {
     if (light.temperature === undefined) return light.color ?? "#ffffff";
     const temperature = light.temperature / 100;
@@ -1635,6 +1635,63 @@
       : 288.1221695283 * Math.pow(temperature - 60, -.0755148492);
     const blue = temperature >= 66 ? 255 : temperature <= 19 ? 0 : 138.5177312231 * Math.log(temperature - 10) - 305.0447927307;
     return "#" + [red, green, blue].map(value => Math.round(Math.max(0, Math.min(255, value))).toString(16).padStart(2, "0")).join("");
+  }
+  // Mirrors the simplified Blockbench preview geometry for every supported light type.
+  function lightPreviewShape(light = {}) {
+    const type = light.type ?? "point",
+      range = light.range ?? 256;
+    if (type === "area")
+      return {
+        kind: "area",
+        width: light.width ?? 16,
+        height: light.height ?? 16,
+        twoSided: !!light.two_sided,
+        range,
+        length: 0,
+        innerAngle: 0,
+        outerAngle: 0,
+        innerRadians: 0,
+        outerRadians: 0,
+        innerRadius: 0,
+        outerRadius: 0,
+        penumbra: 0,
+      };
+    if (type === "spot") {
+      const outerAngle = clampSpotAngle(
+          light.outer_angle ?? 25,
+          0.001,
+          LATTICE_SPOT_ANGLE_MAX,
+          25,
+        ),
+        innerAngle = clampSpotAngle(
+          light.inner_angle ?? 15,
+          0,
+          outerAngle,
+          15,
+        ),
+        innerRadians = (innerAngle * Math.PI) / 180,
+        outerRadians = (outerAngle * Math.PI) / 180,
+        penumbra =
+          outerAngle > 0
+            ? Math.max(0, Math.min(1, (outerAngle - innerAngle) / outerAngle))
+            : 0;
+      return {
+        kind: "spot",
+        range,
+        length: range,
+        innerAngle,
+        outerAngle,
+        innerRadians,
+        outerRadians,
+        innerRadius: range * Math.tan(innerRadians),
+        outerRadius: range * Math.tan(outerRadians),
+        penumbra,
+        shadows: light.shadows !== false,
+      };
+    }
+    if (type === "volumetric")
+      return { kind: "volumetric", range, length: 0 };
+    return { kind: "point", range, length: 0 };
   }
   function validate(data) {
     if (!data || data.version !== 1)
@@ -1816,17 +1873,43 @@
     }
     if (data.lights !== undefined && !Array.isArray(data.lights)) throw Error("lights: array required");
     for (const light of data.lights || []) {
-      if (!light.id || ids.has(light.id)) throw Error("lights: duplicate/empty id");
+      if (!light || typeof light !== "object" || Array.isArray(light))
+        throw Error("lights: object required");
+      if (
+        !light.id ||
+        (typeof light.id === "string" && !light.id.trim()) ||
+        ids.has(light.id)
+      )
+        throw Error("lights: duplicate/empty id");
       ids.add(light.id);
       if (light.bone != null) ref(light.bone, "light.bone");
-      vector(light.position, "light.position");
-      vector(light.rotation, "light.rotation");
-      if (!["point", "area", "volumetric"].includes(light.type ?? "point")) throw Error("light.type");
+      vector(light.position ?? [0, 0, 0], "light.position");
+      vector(light.rotation ?? [0, 0, 0], "light.rotation");
+      const type = light.type ?? "point";
+      if (!["point", "area", "volumetric", "spot"].includes(type)) throw Error("light.type");
+      if (light.enabled !== undefined && typeof light.enabled !== "boolean")
+        throw Error("light.enabled: 需要布尔值");
+      if (light.two_sided !== undefined && typeof light.two_sided !== "boolean")
+        throw Error("light.two_sided: 需要布尔值");
+      if (light.shadows !== undefined && typeof light.shadows !== "boolean")
+        throw Error("light.shadows: 需要布尔值");
       if (!/^#[0-9a-f]{6}$/i.test(light.color ?? "#ffffff")) throw Error("light.color: hex RGB");
       finite(light.intensity ?? 4, "light.intensity", 0, 1e6);
       finite(light.range ?? 256, "light.range", .001, 1e6);
-      finite(light.width ?? 16, "light.width", .001, 1e6);
-      finite(light.height ?? 16, "light.height", .001, 1e6);
+      if (type === "area") {
+        finite(light.width ?? 16, "light.width", .001, 1e6);
+        finite(light.height ?? 16, "light.height", .001, 1e6);
+      }
+      if (type === "spot") {
+        const inner = light.inner_angle ?? 15,
+          outer = light.outer_angle ?? 25;
+        finite(inner, "light.inner_angle", 0, 90);
+        finite(outer, "light.outer_angle", 0, 90);
+        if (!(outer > 0 && outer < 90))
+          throw Error("light.outer_angle: 聚光外半角须大于 0 且小于 90");
+        if (inner > outer)
+          throw Error("light.inner_angle: 聚光内半角不能超过外半角");
+      }
       finite(light.density ?? .08, "light.density", 0, 100);
       finite(light.anisotropy ?? 0, "light.anisotropy", -.9, .9);
       if (light.temperature !== undefined) finite(light.temperature, "light.temperature", 1000, 40000);
@@ -1906,21 +1989,71 @@
     validate(result);
     return result;
   }
-  function writeLivePack(fileSystem, pathModule, config, model) {
+  function parseLiveResource(resource) {
     const match =
-      /^([a-z0-9_.-]+):(models\/[a-z0-9_./-]+\.(?:bbmodel|json))$/.exec(
-        config.resource || "",
+      /^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*):(models\/[a-z0-9_./-]+\.(?:bbmodel|json))$/.exec(
+        resource || "",
       );
     if (
       !match ||
+      !match[1] ||
+      match[1].includes("..") ||
       match[2].split("/").some((part) => part === "." || part === ".." || !part)
     )
       throw Error(
         "模型资源 ID 必须形如 namespace:models/path/model.bbmodel（小写）",
       );
-    if (!config.directory || !pathModule.isAbsolute(config.directory))
+    return { full: resource, namespace: match[1], resourcePath: match[2] };
+  }
+  function livePathIsSymlink(fileSystem, pathModule, target) {
+    try {
+      if (typeof fileSystem.lstatSync === "function")
+        return fileSystem.lstatSync(target).isSymbolicLink();
+    } catch {
+      return false;
+    }
+    // Blockbench scoped fs lacks lstatSync/readlinkSync; readdir dirents still expose d_type.
+    try {
+      const parent = pathModule.dirname(target);
+      if (!fileSystem.existsSync(parent)) return false;
+      const entries = fileSystem.readdirSync(parent, { withFileTypes: true });
+      const base = pathModule.basename(target);
+      for (const entry of entries || []) {
+        if (!entry || entry.name !== base) continue;
+        if (typeof entry.isSymbolicLink === "function")
+          return entry.isSymbolicLink();
+      }
+    } catch {}
+    return false;
+  }
+  function livePathHasSymlink(fileSystem, pathModule, ancestor, target) {
+    let cursor = pathModule.resolve(target);
+    const stop = pathModule.resolve(ancestor);
+    if (cursor !== stop && !cursor.startsWith(stop + pathModule.sep))
+      return true;
+    while (cursor !== stop) {
+      if (
+        fileSystem.existsSync(cursor) &&
+        livePathIsSymlink(fileSystem, pathModule, cursor)
+      )
+        return true;
+      const parent = pathModule.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    return false;
+  }
+  function liveRealpath(fileSystem, pathModule, target) {
+    if (typeof fileSystem.realpathSync === "function")
+      return fileSystem.realpathSync(target);
+    // Blockbench scoped fs lacks realpathSync/readlinkSync; callers pair this with
+    // livePathHasSymlink below the game/pack base to keep the same containment guarantee.
+    return pathModule.resolve(target);
+  }
+  function livePackContext(fileSystem, pathModule, directory) {
+    if (!directory || !pathModule.isAbsolute(directory))
       throw Error("请选择预览资源包的绝对路径");
-    const root = pathModule.resolve(config.directory),
+    const root = pathModule.resolve(directory),
       resolve = (relative) => {
         const result = pathModule.resolve(root, relative);
         if (!result.startsWith(root + pathModule.sep))
@@ -1930,7 +2063,7 @@
         while (cursor !== root) {
           if (
             fileSystem.existsSync(cursor) &&
-            fileSystem.lstatSync(cursor).isSymbolicLink()
+            livePathIsSymlink(fileSystem, pathModule, cursor)
           )
             throw Error("同步目标含符号链接，请选择普通目录");
           cursor = pathModule.dirname(cursor);
@@ -1953,9 +2086,12 @@
         if (fileSystem.existsSync(temporary)) fileSystem.unlinkSync(temporary);
       }
     };
-    const metadata = resolve("pack.mcmeta");
+    return { root, resolve, atomicWrite };
+  }
+  function ensureLivePackMetadata(fileSystem, ctx) {
+    const metadata = ctx.resolve("pack.mcmeta");
     if (!fileSystem.existsSync(metadata))
-      atomicWrite(
+      ctx.atomicWrite(
         "pack.mcmeta",
         JSON.stringify(
           {
@@ -1968,31 +2104,128 @@
           2,
         ),
       );
+  }
+  function readLiveProxy(fileSystem, ctx) {
     const proxyPath = "assets/lattice_live/models/model_proxy.json",
-      proxyFile = resolve(proxyPath),
-      proxy = fileSystem.existsSync(proxyFile)
-        ? JSON.parse(fileSystem.readFileSync(proxyFile, "utf8"))
-        : {};
-    const [_, namespace, resourcePath] = match;
-    if (proxy[namespace] && !Array.isArray(proxy[namespace]))
+      proxyFile = ctx.resolve(proxyPath);
+    let proxy = {};
+    if (fileSystem.existsSync(proxyFile)) {
+      proxy = JSON.parse(fileSystem.readFileSync(proxyFile, "utf8"));
+      if (!proxy || typeof proxy !== "object" || Array.isArray(proxy))
+        throw Error("预览包 model_proxy.json 格式不正确");
+    }
+    return { proxyPath, proxy };
+  }
+  function liveProxyResources(proxy) {
+    const resources = [];
+    for (const [namespace, list] of Object.entries(proxy))
+      if (Array.isArray(list))
+        for (const entry of list) resources.push(`${namespace}:${entry}`);
+    return [...new Set(resources)].sort();
+  }
+  function writeLivePackModel(fileSystem, ctx, pathModule, resource, model) {
+    const parsed = parseLiveResource(resource);
+    const { proxyPath, proxy } = readLiveProxy(fileSystem, ctx);
+    if (proxy[parsed.namespace] && !Array.isArray(proxy[parsed.namespace]))
       throw Error("预览包 model_proxy.json 格式不正确");
-    proxy[namespace] ||= [];
-    if (!proxy[namespace].includes(resourcePath))
-      proxy[namespace].push(resourcePath);
-    atomicWrite(
-      `assets/${namespace}/${resourcePath}`,
+    proxy[parsed.namespace] ||= [];
+    if (!proxy[parsed.namespace].includes(parsed.resourcePath))
+      proxy[parsed.namespace].push(parsed.resourcePath);
+    ensureLivePackMetadata(fileSystem, ctx);
+    const file = pathModule.join(
+      ctx.root,
+      "assets",
+      parsed.namespace,
+      parsed.resourcePath,
+    );
+    ctx.atomicWrite(
+      `assets/${parsed.namespace}/${parsed.resourcePath}`,
       typeof model === "string" ? model : JSON.stringify(model, null, 2),
     );
-    atomicWrite(proxyPath, JSON.stringify(proxy, null, 2));
-    atomicWrite(
-      ".lattice-sync.json",
-      JSON.stringify({
-        version: 1,
-        resource: config.resource,
-        generation: `${Date.now()}-${Math.random()}`,
-      }),
+    ctx.atomicWrite(proxyPath, JSON.stringify(proxy, null, 2));
+    return { parsed, proxy, file };
+  }
+  const newLiveGeneration = () => `${Date.now()}-${Math.random()}`;
+  function writeLiveMarker(ctx, resource, generation, resources) {
+    const marker = { version: 1, resource, generation, resources };
+    ctx.atomicWrite(".lattice-sync.json", JSON.stringify(marker));
+    return marker;
+  }
+  function writeLivePackEx(fileSystem, pathModule, config, model, options = {}) {
+    parseLiveResource(config.resource);
+    const ctx = livePackContext(fileSystem, pathModule, config.directory);
+    const written = writeLivePackModel(
+      fileSystem,
+      ctx,
+      pathModule,
+      config.resource,
+      model,
     );
-    return pathModule.join(root, "assets", namespace, resourcePath);
+    const generation = newLiveGeneration(),
+      resources = liveProxyResources(written.proxy);
+    if (options.marker !== false)
+      writeLiveMarker(ctx, config.resource, generation, resources);
+    return {
+      path: written.file,
+      resource: config.resource,
+      generation,
+      resources,
+      manifest: written.proxy,
+    };
+  }
+  function writeLivePack(fileSystem, pathModule, config, model) {
+    return writeLivePackEx(fileSystem, pathModule, config, model).path;
+  }
+  /* Batch writes share one manifest update flow and a single marker at the end. */
+  function writeLivePackBatchEx(fileSystem, pathModule, directory, items, options = {}) {
+    const ctx = livePackContext(fileSystem, pathModule, directory);
+    const results = [], successes = [];
+    for (const item of items) {
+      try {
+        const written = writeLivePackModel(
+          fileSystem,
+          ctx,
+          pathModule,
+          item.resource,
+          item.model,
+        );
+        const result = {
+          ok: true,
+          resource: item.resource,
+          path: written.file,
+          proxy: written.proxy,
+        };
+        results.push(result);
+        successes.push(result);
+      } catch (error) {
+        if (options.continueOnError === false) throw error;
+        results.push({
+          ok: false,
+          resource: item.resource,
+          error: String((error && error.message) || error),
+        });
+      }
+    }
+    let generation = null, marker = null;
+    if (successes.length) {
+      generation = newLiveGeneration();
+      const last = successes[successes.length - 1],
+        resources = liveProxyResources(last.proxy);
+      if (options.marker !== false)
+        marker = writeLiveMarker(ctx, last.resource, generation, resources);
+      else marker = { version: 1, resource: last.resource, generation, resources };
+      for (const success of successes) {
+        success.generation = generation;
+        success.resources = resources;
+      }
+    }
+    return {
+      ok: results.every((result) => result.ok),
+      results,
+      generation,
+      marker,
+      directory: ctx.root,
+    };
   }
   /* CCD positions are immutable input, radians; segment lengths are preserved. */
   function solveCCD(
@@ -2099,8 +2332,10 @@
     return model;
   }
   function readExtension(model, kind) {
+    // The bedrock codec dispatches `parsed` with the geometry object itself,
+    // while exports attach the extension to minecraft:geometry[0].
     const destination = kind === "bedrock" ? model["minecraft:geometry"]?.[0] : model;
-    return destination?.lattice ?? model.unhandled_root_fields?.lattice;
+    return destination?.lattice ?? model.lattice ?? model.unhandled_root_fields?.lattice;
   }
   // Unit profile along local +Y: a flat, rounded root at -1 and a pointed tail at +1.
   // Keep the endpoints unchanged so viewport picking and all drag transforms retain their frame.
@@ -2108,10 +2343,2249 @@
     return [[0, -1], [0.55, -1], [0.85, -0.9], [1, -0.65],
       [0.9, -0.4], [0.65, 0], [0.35, 0.45], [0, 1]];
   }
+  /* ------------------------------------------------------------------ *
+   * Live sync: project name mapping, runtime state machine, local HTTP
+   * service and multi-project sync session. Pure Node-friendly code; the
+   * Blockbench UI lives after the Plugin guard further down.
+   * ------------------------------------------------------------------ */
+  const LIVE_DEFAULT_PORT = 48721;
+  const LIVE_STATUS = Object.freeze({
+    IDLE: "未同步",
+    SYNCING: "同步中",
+    SYNCED: "已同步",
+    AUTO_ARMED: "自动同步中",
+    AUTO_SYNCED: "已自动同步",
+  });
+  const LIVE_RESERVED_SLUGS = Object.freeze({
+    preview: "preview_project",
+    model_proxy: "model_proxy_project",
+  });
+  function safeNodeRequire(name) {
+    try {
+      return typeof require === "function" ? require(name) : null;
+    } catch {
+      return null;
+    }
+  }
+  function utf8ByteArray(text) {
+    if (typeof TextEncoder !== "undefined")
+      return Array.from(new TextEncoder().encode(String(text)));
+    const encoded = unescape(encodeURIComponent(String(text)));
+    return Array.from(encoded, (char) => char.charCodeAt(0));
+  }
+  function sha1Hex(text) {
+    const bytes = utf8ByteArray(text);
+    const bitLength = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    const high = Math.floor(bitLength / 0x100000000),
+      low = bitLength >>> 0;
+    bytes.push(
+      (high >>> 24) & 255, (high >>> 16) & 255, (high >>> 8) & 255, high & 255,
+      (low >>> 24) & 255, (low >>> 16) & 255, (low >>> 8) & 255, low & 255,
+    );
+    let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+    const rol = (value, bits) => ((value << bits) | (value >>> (32 - bits))) >>> 0;
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      const w = new Array(80);
+      for (let i = 0; i < 16; i++) {
+        const j = offset + i * 4;
+        w[i] = ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+      }
+      for (let i = 16; i < 80; i++)
+        w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      let a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (let i = 0; i < 80; i++) {
+        let f, k;
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        const temp = (rol(a, 5) + f + e + k + w[i]) >>> 0;
+        e = d; d = c; c = rol(b, 30); b = a; a = temp;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4].map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+  }
+  function liveBasename(value) {
+    const text = String(value || "").replace(/[\\/]+$/, ""),
+      parts = text.split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+  function liveDirname(value) {
+    const text = String(value || "").replace(/[\\/]+$/, ""),
+      index = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+    return index < 0 ? "" : index === 0 ? text[0] : text.slice(0, index);
+  }
+  function normalizeAbsoluteSavePath(savePath, pathModule) {
+    const raw = String(savePath || "");
+    try {
+      if (pathModule && typeof pathModule.resolve === "function")
+        return pathModule.resolve(raw);
+    } catch {}
+    let text = raw.replace(/\\/g, "/");
+    const driveMatch = /^([A-Za-z]):/.exec(text),
+      prefix = driveMatch ? driveMatch[1].toUpperCase() + ":" : "";
+    let rest = driveMatch ? text.slice(2) : text;
+    const out = [];
+    for (const part of rest.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") out.pop();
+      else out.push(part);
+    }
+    return prefix + "/" + out.join("/");
+  }
+  function resolveProjectResource(savePath, options = {}) {
+    const pathModule = options.path || safeNodeRequire("path");
+    if (typeof savePath !== "string" || !savePath.trim())
+      return {
+        ok: false, savePath: "", base: "", stem: "", slug: null,
+        resource: null, command: null, fallback: false, reserved: false,
+        warning: null, error: "工程尚未保存为 .bbmodel 文件",
+      };
+    const absolute = normalizeAbsoluteSavePath(savePath, pathModule),
+      base = liveBasename(absolute);
+    if (!/\.bbmodel$/i.test(base))
+      return {
+        ok: false, savePath: absolute, base, stem: base, slug: null,
+        resource: null, command: null, fallback: false, reserved: false,
+        warning: null,
+        error: "仅支持已保存的 .bbmodel 工程文件；Java/Bedrock 请使用高级手动模式",
+      };
+    const stem = base.replace(/\.bbmodel$/i, ""),
+      normalized = stem.normalize("NFKC").toLowerCase();
+    const direct =
+      /^[a-z0-9][a-z0-9_.-]*$/.test(normalized) && !normalized.includes("..");
+    let slug, fallback = false, reserved = false, warning = null;
+    if (direct) slug = normalized;
+    else {
+      fallback = true;
+      slug = `model_${sha1Hex(absolute).slice(0, 6)}`;
+      warning = `文件名含无法直接用于资源 ID 的字符，已映射为 ${slug}；改成英文/数字文件名可得到更直观的命令名`;
+    }
+    if (Object.prototype.hasOwnProperty.call(LIVE_RESERVED_SLUGS, slug)) {
+      slug = LIVE_RESERVED_SLUGS[slug];
+      reserved = true;
+      if (!warning)
+        warning = `工程名 ${normalized} 是保留名，已映射为 ${slug}`;
+    }
+    return {
+      ok: true, savePath: absolute, base, stem, normalized, slug,
+      resource: `lattice_live:models/${slug}.bbmodel`,
+      command: `/lattice_preview place ${slug}`,
+      fallback, reserved, warning, error: null,
+    };
+  }
+  // Explicit in-game id typed in the sync panel; the default stays the
+  // normalized project filename so empty input falls back to the mapping above.
+  function normalizeLiveGameId(value) {
+    const raw = value == null ? "" : String(value).trim();
+    if (!raw) return { ok: true, id: null, empty: true, error: null };
+    const normalized = raw.normalize("NFKC").toLowerCase();
+    if (
+      normalized.length > 80 ||
+      !/^[a-z0-9][a-z0-9_.-]*$/.test(normalized) ||
+      normalized.includes("..")
+    )
+      return {
+        ok: false,
+        id: null,
+        empty: false,
+        error:
+          "游戏内 id 需以小写英文或数字开头，只含 a-z、0-9、_、-、.，且不能包含 ..",
+      };
+    if (Object.prototype.hasOwnProperty.call(LIVE_RESERVED_SLUGS, normalized))
+      return {
+        ok: false,
+        id: null,
+        empty: false,
+        error: `游戏内 id“${normalized}”是保留名，请换一个名称`,
+      };
+    return { ok: true, id: normalized, empty: false, error: null };
+  }
+  function resolveProjectResources(projects, options = {}) {
+    const list = Array.isArray(projects) ? projects : [];
+    const gameIdFor =
+      typeof options.gameIdFor === "function" ? options.gameIdFor : null;
+    const entries = list.map((project, index) => {
+      const savePath =
+        project && typeof project.save_path === "string" ? project.save_path : "";
+      const mapping = resolveProjectResource(savePath, options);
+      if (gameIdFor && mapping.ok) {
+        const override = normalizeLiveGameId(gameIdFor(project));
+        if (override.ok && override.id) {
+          mapping.slug = override.id;
+          mapping.resource = `lattice_live:models/${override.id}.bbmodel`;
+          mapping.command = `/lattice_preview place ${override.id}`;
+          mapping.fallback = false;
+          mapping.reserved = false;
+          mapping.warning = null;
+        }
+      }
+      const displayName =
+        project &&
+        (project.name ||
+          (typeof project.getDisplayName === "function"
+            ? project.getDisplayName(false)
+            : ""));
+      return {
+        index,
+        project,
+        uuid: project && project.uuid != null ? project.uuid : null,
+        name: displayName || "",
+        savePath: mapping.savePath || savePath,
+        ...mapping,
+        conflict: false,
+        conflictWith: [],
+        syncable: !!(mapping.ok && savePath),
+      };
+    });
+    const groups = new Map();
+    for (const entry of entries) {
+      if (!entry.ok || !entry.slug) continue;
+      if (!groups.has(entry.slug)) groups.set(entry.slug, []);
+      groups.get(entry.slug).push(entry);
+    }
+    for (const [slug, group] of groups) {
+      const distinct = [];
+      for (const entry of group) {
+        const identity =
+          entry.uuid != null
+            ? `uuid:${entry.uuid}`
+            : `path:${entry.savePath}:${entry.index}`;
+        if (!distinct.some((item) => item.identity === identity))
+          distinct.push({ identity, entry });
+      }
+      if (distinct.length < 2) continue;
+      const paths = distinct.map(
+        (item) => item.entry.savePath || "(未保存)",
+      );
+      const message = `预览资源名 \`${slug}\` 冲突：\`${paths.join("` 与 `")}\`，请重命名其中一个工程文件`;
+      for (const entry of group) {
+        entry.conflict = true;
+        entry.syncable = false;
+        entry.error = message;
+        entry.conflictWith = distinct
+          .filter((item) => item.entry !== entry)
+          .map((item) => item.entry.savePath || "(未保存)");
+      }
+    }
+    return entries;
+  }
+  function createSyncRuntime() {
+    return {
+      auto: false,
+      enabled: false,
+      status: LIVE_STATUS.IDLE,
+      busy: false,
+      busyKind: null,
+      error: null,
+    };
+  }
+  function applySyncEvent(runtime, event) {
+    const current = runtime || createSyncRuntime(),
+      type = typeof event === "string" ? event : event && event.type,
+      value = event && typeof event === "object" ? event.value : undefined,
+      message =
+        event && typeof event === "object" && event.error
+          ? String(event.error)
+          : "同步失败";
+    const next = { ...current };
+    const autoOn = type === "auto-on" || (type === "auto" && value === true),
+      autoOff = type === "auto-off" || (type === "auto" && value === false);
+    if (autoOn) {
+      next.auto = true;
+      next.enabled = true;
+      if (next.busy) {
+        if (next.busyKind === "auto") next.status = LIVE_STATUS.AUTO_ARMED;
+      } else next.status = LIVE_STATUS.AUTO_ARMED;
+      next.error = null;
+      return next;
+    }
+    if (autoOff) {
+      next.auto = false;
+      next.error = null;
+      if (next.busy && next.busyKind === "manual") {
+        next.status = LIVE_STATUS.SYNCING;
+      } else if (next.status === LIVE_STATUS.AUTO_SYNCED) {
+        next.status = LIVE_STATUS.SYNCED;
+      } else if (next.status === LIVE_STATUS.AUTO_ARMED) {
+        next.status = LIVE_STATUS.IDLE;
+      }
+      return next;
+    }
+    switch (type) {
+      case "manual-start":
+        if (current.busy) return current;
+        next.enabled = true;
+        next.busy = true;
+        next.busyKind = "manual";
+        next.status = LIVE_STATUS.SYNCING;
+        next.error = null;
+        return next;
+      case "manual-success":
+        next.enabled = true;
+        next.busy = false;
+        next.busyKind = null;
+        next.status = LIVE_STATUS.SYNCED;
+        next.error = null;
+        return next;
+      case "manual-failure":
+        next.enabled = true;
+        next.busy = false;
+        next.busyKind = null;
+        next.error = message;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "auto-start":
+        if (!next.auto || current.busy) return current;
+        next.enabled = true;
+        next.busy = true;
+        next.busyKind = "auto";
+        next.status = LIVE_STATUS.AUTO_ARMED;
+        next.error = null;
+        return next;
+      case "auto-success":
+        next.busy = false;
+        next.busyKind = null;
+        next.status = next.auto ? LIVE_STATUS.AUTO_SYNCED : LIVE_STATUS.SYNCED;
+        next.error = null;
+        return next;
+      case "auto-failure":
+        next.busy = false;
+        next.busyKind = null;
+        next.error = message;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "target-changed":
+      case "resource-changed":
+        next.error = current.busy ? "目标已变化，请重新同步" : null;
+        next.busy = false;
+        next.busyKind = null;
+        next.status = next.auto ? LIVE_STATUS.AUTO_ARMED : LIVE_STATUS.IDLE;
+        return next;
+      case "reset":
+        return createSyncRuntime();
+      default:
+        return current;
+    }
+  }
+  function validateLivePort(value) {
+    const port =
+      typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535)
+      return {
+        ok: false,
+        message: "端口必须是 1024–65535 之间的整数",
+      };
+    return { ok: true, port };
+  }
+  function formatLiveStartCommand(port = LIVE_DEFAULT_PORT, defaultPort = LIVE_DEFAULT_PORT) {
+    const parsed = Number(port);
+    if (!Number.isFinite(parsed) || parsed === defaultPort)
+      return "/lattice_models live start";
+    return `/lattice_models live start ${parsed}`;
+  }
+  function validateLivePackPaths(gameDir, packDir, fileSystem, pathModule) {
+    const invalid = (message) => ({ ok: false, reason: "invalid-pack-dir", message });
+    if (typeof gameDir !== "string" || typeof packDir !== "string")
+      return invalid("gameDir 和 packDir 必须是字符串路径");
+    if (
+      !gameDir.trim() ||
+      !packDir.trim() ||
+      gameDir.includes("\0") ||
+      packDir.includes("\0") ||
+      gameDir.length > 4096 ||
+      packDir.length > 4096
+    )
+      return invalid("gameDir 或 packDir 无效");
+    if (!pathModule.isAbsolute(gameDir) || !pathModule.isAbsolute(packDir))
+      return invalid("gameDir 和 packDir 必须是绝对路径");
+    if (
+      gameDir.split(/[\\/]/).includes("..") ||
+      packDir.split(/[\\/]/).includes("..")
+    )
+      return invalid("gameDir 和 packDir 不能包含 ..");
+    const normGameDir = pathModule.resolve(gameDir),
+      normPackDir = pathModule.resolve(packDir),
+      expected = pathModule.resolve(normGameDir, "resourcepacks", "lattice_live");
+    if (normPackDir !== expected)
+      return invalid("packDir 必须位于 gameDir/resourcepacks/lattice_live");
+    let gameStat, packStat, realGameDir, realPackDir;
+    try {
+      gameStat = fileSystem.statSync(normGameDir);
+    } catch {
+      return invalid("gameDir 不存在或无法访问");
+    }
+    try {
+      packStat = fileSystem.statSync(normPackDir);
+    } catch {
+      return invalid("packDir 必须存在且为目录（请先在游戏内执行 /lattice_models live start）");
+    }
+    if (!gameStat.isDirectory()) return invalid("gameDir 不是目录");
+    if (!packStat.isDirectory()) return invalid("packDir 不是目录");
+    try {
+      realGameDir = liveRealpath(fileSystem, pathModule, normGameDir);
+      realPackDir = liveRealpath(fileSystem, pathModule, normPackDir);
+      if (
+        typeof fileSystem.realpathSync !== "function" &&
+        livePathHasSymlink(fileSystem, pathModule, normGameDir, normPackDir)
+      )
+        return invalid(
+          "packDir 解析符号链接后不在 gameDir/resourcepacks/lattice_live（拒绝符号链接逃逸）",
+        );
+    } catch {
+      return invalid("gameDir 或 packDir 无法解析真实路径（路径不能包含符号链接）");
+    }
+    const expectedReal = pathModule.join(realGameDir, "resourcepacks", "lattice_live");
+    if (
+      realPackDir !== expectedReal ||
+      pathModule.basename(realPackDir) !== "lattice_live" ||
+      pathModule.basename(pathModule.dirname(realPackDir)) !== "resourcepacks"
+    )
+      return invalid("packDir 解析符号链接后不在 gameDir/resourcepacks/lattice_live（拒绝符号链接逃逸）");
+    return { ok: true, normGameDir, normPackDir, realGameDir, realPackDir };
+  }
+  function defaultLivePidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    const proc = typeof process !== "undefined" ? process : null;
+    if (!proc || typeof proc.kill !== "function") return true;
+    if (proc.pid === pid) return true;
+    try {
+      proc.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return !!(error && error.code === "EPERM");
+    }
+  }
+  function isLoopbackAddress(address) {
+    if (typeof address !== "string") return false;
+    return (
+      address === "127.0.0.1" ||
+      address === "::1" ||
+      address === "::ffff:127.0.0.1" ||
+      /^127\./.test(address) ||
+      /^::ffff:127\./.test(address)
+    );
+  }
+  function jsonRespond(res, status, body) {
+    if (!res || res.writableEnded || res.destroyed) return;
+    const data = JSON.stringify(body);
+    const length =
+      typeof Buffer !== "undefined"
+        ? Buffer.byteLength(data)
+        : data.length;
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": length,
+      "Cache-Control": "no-store",
+    });
+    res.end(data);
+  }
+  function describeLiveListenError(error, port) {
+    const code = (error && error.code) || "unknown";
+    if (code === "EADDRINUSE")
+      return {
+        code,
+        message: `端口 ${port} 被占用，请在插件设置修改端口，并在游戏内输入 \`/lattice_models live start <新端口>\``,
+        command: "/lattice_models live start <新端口>",
+        suggestion: "请在插件设置修改端口（1024–65535），或在本窗口临时改用其它端口",
+      };
+    if (code === "EACCES")
+      return {
+        code,
+        message: `无法监听 127.0.0.1:${port}（没有权限）`,
+        command: formatLiveStartCommand(port),
+      };
+    return {
+      code,
+      message: `无法启动本机同步服务（127.0.0.1:${port}）：${(error && error.message) || code}`,
+    };
+  }
+  /* Blockbench 5.2.4 的插件 require 只开放 SAFE_APIS 与 fs/https/net 等权限模块，
+     不支持 "http"。这里用 net 实现 live sync 所需的最小 HTTP/1.1 适配器。 */
+  function createNetHttpServerModule(netModule) {
+    if (!netModule || typeof netModule.createServer !== "function") return null;
+    const reasons = {
+      200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
+      405: "Method Not Allowed", 408: "Request Timeout", 410: "Gone",
+      426: "Upgrade Required", 500: "Internal Server Error",
+      503: "Service Unavailable",
+    };
+    function makeEmitter() {
+      const map = new Map();
+      return {
+        on(type, fn) {
+          const list = map.get(type) || [];
+          list.push(fn);
+          map.set(type, list);
+          return this;
+        },
+        once(type, fn) {
+          const wrap = (...args) => {
+            this.removeListener(type, wrap);
+            fn(...args);
+          };
+          return this.on(type, wrap);
+        },
+        removeListener(type, fn) {
+          const list = map.get(type);
+          if (!list) return this;
+          const index = list.indexOf(fn);
+          if (index >= 0) list.splice(index, 1);
+          return this;
+        },
+        emit(type, ...args) {
+          for (const fn of [...(map.get(type) || [])]) {
+            try { fn(...args); } catch {}
+          }
+          return true;
+        },
+        listenerCount(type) {
+          return (map.get(type) || []).length;
+        },
+      };
+    }
+    function createServer(handler) {
+      const emitter = makeEmitter();
+      const sockets = new Set();
+      const netServer = netModule.createServer((socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+        let buffer = Buffer.alloc(0);
+        let request = null;
+        let response = null;
+        let responseEnded = false;
+        let requestEnded = false;
+        let received = 0;
+        let failed = false;
+        let timer = null;
+
+        const clearTimer = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        };
+        const failParse = (error) => {
+          if (failed || responseEnded) return;
+          failed = true;
+          clearTimer();
+          if (emitter.listenerCount("clientError"))
+            emitter.emit("clientError", error || new Error("bad request"), socket);
+          else {
+            try {
+              socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            } catch {}
+          }
+        };
+        socket.on("close", () => {
+          sockets.delete(socket);
+          clearTimer();
+          if (response && !responseEnded && response._emitClose) response._emitClose();
+        });
+
+        const finishRequest = () => {
+          if (!request || requestEnded) return;
+          requestEnded = true;
+          if (!request._discard)
+            try { request._emit("end"); } catch {}
+        };
+        const deliverBody = () => {
+          if (!request || requestEnded) return;
+          if (received >= request._contentLength) {
+            buffer = Buffer.alloc(0);
+            return finishRequest();
+          }
+          if (!buffer.length) return;
+          const remaining = request._contentLength - received;
+          const take = Math.min(remaining, buffer.length);
+          const piece = buffer.subarray(0, take);
+          buffer = buffer.subarray(take);
+          received += piece.length;
+          if (!request._discard)
+            try { request._emit("data", piece); } catch {}
+          if (received >= request._contentLength) {
+            buffer = Buffer.alloc(0);
+            finishRequest();
+          }
+        };
+
+        const parseHead = (headEnd) => {
+          const headText = buffer.subarray(0, headEnd).toString("latin1");
+          buffer = buffer.subarray(headEnd + 4);
+          const lines = headText.split("\r\n");
+          const requestLine = (lines.shift() || "").split(" ");
+          if (requestLine.length < 3) return failParse(new Error("malformed request line"));
+          const [method, url, version] = requestLine;
+          const headers = {};
+          for (const line of lines) {
+            if (!line) continue;
+            const colon = line.indexOf(":");
+            if (colon <= 0) return failParse(new Error("malformed request header"));
+            const key = line.slice(0, colon).trim().toLowerCase();
+            const value = line.slice(colon + 1).trim();
+            headers[key] =
+              headers[key] === undefined ? value : `${headers[key]}, ${value}`;
+          }
+          if (String(headers["transfer-encoding"] || "").toLowerCase().includes("chunked"))
+            return failParse(new Error("chunked request body is not supported"));
+          let contentLength = 0;
+          if (headers["content-length"] !== undefined) {
+            contentLength = Number(headers["content-length"]);
+            if (
+              !Number.isInteger(contentLength) ||
+              contentLength < 0
+            )
+              return failParse(new Error("invalid content-length"));
+          }
+          const requestEmitter = makeEmitter();
+          const responseEmitter = makeEmitter();
+          let responseClosed = false;
+          let responseHeaders = {};
+          const emitResponseClose = () => {
+            if (responseClosed) return;
+            responseClosed = true;
+            responseEmitter.emit("close");
+          };
+          request = {
+            method,
+            url,
+            headers,
+            httpVersion: String(version).replace(/^HTTP\//, ""),
+            socket: { remoteAddress: socket.remoteAddress },
+            _contentLength: contentLength,
+            _discard: false,
+            on: (...args) => (requestEmitter.on(...args), request),
+            once: (...args) => (requestEmitter.once(...args), request),
+            removeListener: (...args) => (requestEmitter.removeListener(...args), request),
+            _emit: (...args) => requestEmitter.emit(...args),
+            resume() { request._discard = true; },
+            destroy() { try { socket.destroy(); } catch {} },
+            setTimeout(ms, callback) {
+              clearTimer();
+              if (!Number.isFinite(ms) || ms <= 0) return request;
+              timer = setTimeout(() => {
+                timer = null;
+                if (!responseEnded) {
+                  try { callback?.(); } catch {}
+                }
+              }, ms);
+              if (timer && typeof timer.unref === "function") timer.unref();
+              return request;
+            },
+          };
+          response = {
+            writableEnded: false,
+            destroyed: false,
+            statusCode: 200,
+            on: (...args) => (responseEmitter.on(...args), response),
+            once: (...args) => (responseEmitter.once(...args), response),
+            removeListener: (...args) => (responseEmitter.removeListener(...args), response),
+            _emitClose: emitResponseClose,
+            writeHead(status, headersOut = {}) {
+              response.statusCode = status;
+              responseHeaders = { ...headersOut };
+            },
+            end(payload) {
+              if (responseEnded) return;
+              responseEnded = true;
+              response.writableEnded = true;
+              clearTimer();
+              if (socket.destroyed || failed) {
+                emitResponseClose();
+                return;
+              }
+              const headersOut = { ...responseHeaders };
+              let body = payload == null ? "" : payload;
+              if (typeof body !== "string" && !Buffer.isBuffer(body))
+                body = String(body);
+              if (
+                !Object.keys(headersOut).some(
+                  (key) => key.toLowerCase() === "content-length",
+                )
+              )
+                headersOut["Content-Length"] = Buffer.byteLength(body);
+              const status = response.statusCode || 200;
+              const lines = [
+                `HTTP/1.1 ${status} ${reasons[status] || "OK"}`,
+              ];
+              for (const [key, value] of Object.entries(headersOut)) {
+                if (value === undefined || value === null) continue;
+                if (key.toLowerCase() === "connection") continue;
+                lines.push(`${key}: ${value}`);
+              }
+              lines.push("Connection: close");
+              try {
+                socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+                socket.end(body);
+              } catch {}
+              emitResponseClose();
+            },
+          };
+          try {
+            handler(request, response);
+          } catch {
+            try {
+              response.writeHead(500, { "Content-Type": "application/json" });
+              response.end('{"ok":false,"reason":"internal-error"}');
+            } catch {}
+            return;
+          }
+          deliverBody();
+        };
+
+        socket.on("data", (chunk) => {
+          if (failed) return;
+          if (requestEnded && responseEnded) return;
+          buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+          if (!request) {
+            const headEnd = buffer.indexOf("\r\n\r\n");
+            if (headEnd < 0) {
+              if (buffer.length > 16384)
+                failParse(new Error("request headers too large"));
+              return;
+            }
+            parseHead(headEnd);
+            return;
+          }
+          if (!requestEnded) deliverBody();
+        });
+      });
+      netServer.on("error", (error) => emitter.emit("error", error));
+      const server = {
+        on: (...args) => (emitter.on(...args), server),
+        once: (...args) => (emitter.once(...args), server),
+        removeListener: (...args) => (emitter.removeListener(...args), server),
+        address() {
+          return netServer.address();
+        },
+        close(callback) {
+          let called = false;
+          const done = () => {
+            if (called) return;
+            called = true;
+            if (typeof callback === "function") callback();
+          };
+          try {
+            netServer.close(done);
+          } catch {
+            done();
+          }
+          return server;
+        },
+        closeIdleConnections() {},
+        closeAllConnections() {
+          for (const socket of [...sockets]) {
+            try { socket.destroy(); } catch {}
+          }
+        },
+        listen(port, host, callback) {
+          netServer.listen(port, host, () => {
+            if (typeof callback === "function") callback();
+          });
+          return server;
+        },
+      };
+      return server;
+    }
+    return { createServer };
+  }
+  function resolveLiveHttpModule(options = {}) {
+    if (options.http) return options.http;
+    if (options.http !== false) {
+      const nativeHttp = safeNodeRequire("http");
+      if (nativeHttp) return nativeHttp;
+    }
+    const netModule = options.net || safeNodeRequire("net");
+    return netModule ? createNetHttpServerModule(netModule) : null;
+  }
+  function createLiveSyncServer(options = {}) {
+    const httpModule = resolveLiveHttpModule(options);
+    const fsModule = options.fs || safeNodeRequire("fs");
+    const pathModule = options.path || safeNodeRequire("path");
+    const cryptoModule = options.crypto || safeNodeRequire("crypto");
+    if (!fsModule)
+      throw Error(
+        "本机同步服务需要文件访问权限，请在 Blockbench 权限弹窗中选择允许后重试",
+      );
+    if (!httpModule)
+      throw Error(
+        "本机同步服务需要网络访问权限，请在 Blockbench 权限弹窗中选择允许后重试",
+      );
+    if (!pathModule)
+      throw Error("本机同步服务需要 Blockbench 桌面版的 Node 环境");
+    const host = options.host || "127.0.0.1";
+    const clock = options.now || (() => Date.now());
+    const pollTimeoutMs = Math.max(
+      0,
+      Math.min(10000, Number.isFinite(options.pollTimeoutMs) ? options.pollTimeoutMs : 10000),
+    );
+    const idleTimeoutMs = Number.isFinite(options.idleTimeoutMs)
+      ? options.idleTimeoutMs
+      : 25000;
+    const maxConnections = Number.isInteger(options.maxConnections)
+      ? options.maxConnections
+      : 32;
+    const maxBodyBytes = Number.isInteger(options.maxBodyBytes)
+      ? options.maxBodyBytes
+      : 16384;
+    const sweepIntervalMs = Number.isFinite(options.sweepIntervalMs)
+      ? options.sweepIntervalMs
+      : 5000;
+    const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
+      ? options.requestTimeoutMs
+      : 5000;
+    const longPollTimeoutMs = Number.isFinite(options.longPollTimeoutMs)
+      ? options.longPollTimeoutMs
+      : 15000;
+    const pidAlive =
+      typeof options.pidAlive === "function"
+        ? (...args) => { try { return !!options.pidAlive(...args); } catch { return false; } }
+        : defaultLivePidAlive;
+    const normalizeServerPort = (value) => {
+      if (value === undefined || value === null) return LIVE_DEFAULT_PORT;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535)
+        throw Error("端口必须是 1024–65535 之间的整数");
+      return parsed;
+    };
+    let port = normalizeServerPort(options.port),
+      boundPort = null,
+      currentServer = null,
+      listening = false,
+      listenError = null,
+      listenPromise = null,
+      sweepTimer = null,
+      connectionSeq = 0;
+    const connections = new Map(),
+      listeners = new Set();
+    let activeConnectionId = null;
+    const randomToken = () => {
+      try {
+        if (cryptoModule && cryptoModule.randomBytes)
+          return cryptoModule.randomBytes(4).toString("hex");
+      } catch {}
+      return Math.random().toString(36).slice(2, 10);
+    };
+    const pluginId = options.pluginId || `bb-${randomToken()}`;
+    const getPort = () => boundPort ?? port;
+    const hostLabel = () => `127.0.0.1:${getPort()} 或 localhost:${getPort()}`;
+    const hostAllowed = (value) => {
+      if (typeof value !== "string") return false;
+      const lower = value.trim().toLowerCase();
+      return (
+        lower === `127.0.0.1:${getPort()}` ||
+        lower === `localhost:${getPort()}`
+      );
+    };
+    function emitChange() {
+      const snapshot = getSnapshot();
+      for (const listener of [...listeners]) {
+        try {
+          listener(snapshot);
+        } catch (error) {
+          try { console.error("[Lattice live sync]", error); } catch {}
+        }
+      }
+    }
+    function getSnapshot() {
+      const activeId = activeConnectionId;
+      return {
+        listening,
+        host,
+        port: getPort(),
+        requestedPort: port,
+        error: listenError,
+        pluginId,
+        activeConnectionId: activeId,
+        connections: [...connections.values()].map((conn) => ({
+          connectionId: conn.connectionId,
+          sessionId: conn.sessionId,
+          pid: conn.pid,
+          gameDir: conn.gameDir,
+          packDir: conn.packDir,
+          label: conn.label,
+          latticeVersion: conn.latticeVersion,
+          protocol: conn.protocol,
+          connectedAt: conn.connectedAt,
+          lastSeen: conn.lastSeen,
+          active: conn.connectionId === activeId,
+          status: conn.online ? "已连接" : "已断开",
+          report: { ...conn.report },
+        })),
+      };
+    }
+    function addEvent(conn, event) {
+      if (!conn) return null;
+      conn.seq += 1;
+      const entry = { seq: conn.seq, ...event };
+      conn.events.push(entry);
+      if (conn.events.length > 100)
+        conn.events.splice(0, conn.events.length - 100);
+      wake(conn);
+      return entry;
+    }
+    function deliverPoll(conn, res, since) {
+      const delivered = conn.events.filter((event) => event.seq > since);
+      if (delivered.length) {
+        const maxSeq = delivered[delivered.length - 1].seq;
+        conn.events = conn.events.filter((event) => event.seq > maxSeq);
+      } else {
+        conn.events = conn.events.filter((event) => event.seq > since);
+      }
+      conn.lastSeen = clock();
+      jsonRespond(res, 200, {
+        ok: true,
+        serverTime: clock(),
+        events: delivered,
+      });
+    }
+    function wake(conn) {
+      const pending = conn && conn.pendingPoll;
+      if (!pending) return;
+      conn.pendingPoll = null;
+      clearTimeout(pending.timer);
+      deliverPoll(conn, pending.res, pending.since);
+    }
+    function promoteAfterActiveRemoved() {
+      if (activeConnectionId && connections.has(activeConnectionId)) return;
+      const remaining = [...connections.values()];
+      if (!remaining.length) {
+        activeConnectionId = null;
+        return;
+      }
+      if (remaining.length === 1) {
+        activeConnectionId = remaining[0].connectionId;
+        addEvent(remaining[0], { type: "active", active: true });
+        return;
+      }
+      const preferred =
+        typeof options.getPreferredGameDir === "function"
+          ? options.getPreferredGameDir()
+          : null;
+      if (preferred) {
+        const matches = remaining.filter(
+          (conn) => conn.realGameDir === preferred || conn.gameDir === preferred,
+        );
+        if (matches.length === 1) {
+          activeConnectionId = matches[0].connectionId;
+          addEvent(matches[0], { type: "active", active: true });
+          return;
+        }
+      }
+      activeConnectionId = null;
+    }
+    function removeConnection(id, choose = {}) {
+      const conn = connections.get(id);
+      if (!conn) return false;
+      connections.delete(id);
+      conn.online = false;
+      const pending = conn.pendingPoll;
+      conn.pendingPoll = null;
+      if (pending) {
+        clearTimeout(pending.timer);
+        if (!pending.res.writableEnded && choose.expired !== false)
+          jsonRespond(pending.res, 410, {
+            ok: false,
+            reason: "connection-expired",
+            message: "连接已失效，请重新 connect",
+          });
+      }
+      if (activeConnectionId === id) {
+        activeConnectionId = null;
+        if (!choose.noPromote) promoteAfterActiveRemoved();
+      }
+      if (!choose.silent) emitChange();
+      return true;
+    }
+    function setActive(connectionId) {
+      const target = connections.get(connectionId);
+      if (!target)
+        return { ok: false, reason: "unknown-connection", message: "连接不存在或已断开" };
+      if (activeConnectionId === connectionId)
+        return { ok: true, changed: false, connectionId };
+      const previousId = activeConnectionId;
+      activeConnectionId = connectionId;
+      if (previousId) {
+        const previous = connections.get(previousId);
+        if (previous)
+          addEvent(previous, {
+            type: "detach",
+            reason: "switched",
+            message: "与 Blockbench 的自动同步已断开（已切换到另一个游戏客户端）",
+            label: target.label || "",
+          });
+      }
+      addEvent(target, { type: "active", active: true });
+      emitChange();
+      return { ok: true, changed: true, connectionId };
+    }
+    function pushPublish(connectionId, resource, generation) {
+      if (connectionId && typeof connectionId === "object") {
+        const payload = connectionId;
+        connectionId = payload.connectionId;
+        resource = payload.resource;
+        generation = payload.generation;
+      }
+      const id = connectionId || activeConnectionId;
+      const conn = id ? connections.get(id) : null;
+      if (!conn) return false;
+      addEvent(conn, { type: "publish", resource, generation });
+      return true;
+    }
+    function sweepConnections() {
+      const timestamp = clock();
+      let changed = false;
+      for (const conn of [...connections.values()]) {
+        const deadPid = !pidAlive(conn.pid);
+        const stale =
+          !conn.pendingPoll && timestamp - conn.lastSeen > idleTimeoutMs;
+        if (deadPid || stale) {
+          removeConnection(conn.connectionId, {
+            reason: deadPid ? "pid-dead" : "timeout",
+            expired: true,
+            silent: true,
+          });
+          changed = true;
+        }
+      }
+      if (changed) emitChange();
+    }
+    function startSweep() {
+      if (sweepTimer) return;
+      sweepTimer = setInterval(sweepConnections, sweepIntervalMs);
+      if (sweepTimer && typeof sweepTimer.unref === "function") sweepTimer.unref();
+    }
+    function stopSweep() {
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    }
+    function readJsonBody(req, res, callback) {
+      let done = false, size = 0;
+      const chunks = [];
+      const fail = (status, reason, message) => {
+        if (done) return;
+        done = true;
+        jsonRespond(res, status, { ok: false, reason, message });
+        try { req.resume(); } catch {}
+      };
+      req.on("data", (chunk) => {
+        if (done) return;
+        size += chunk.length;
+        if (size > maxBodyBytes) {
+          fail(400, "invalid-request", "请求体超过 16 KiB 限制");
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (done) return;
+        done = true;
+        let text = "";
+        try { text = Buffer.concat(chunks).toString("utf8"); } catch { text = String(chunks.join("")); }
+        let body;
+        try {
+          body = text ? JSON.parse(text) : null;
+        } catch {
+          return jsonRespond(res, 400, {
+            ok: false,
+            reason: "invalid-request",
+            message: "请求体不是有效的 JSON",
+          });
+        }
+        callback(body);
+      });
+      req.on("error", () => { done = true; });
+    }
+    function handleConnect(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      if (body.protocol !== 1)
+        return jsonRespond(res, 426, {
+          ok: false,
+          reason: "protocol-mismatch",
+          message: "Blockbench 插件 Lattice 协议版本不兼容，请更新插件/模组",
+        });
+      if (
+        typeof body.sessionId !== "string" ||
+        !body.sessionId.trim() ||
+        body.sessionId.length > 128
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "sessionId 无效",
+        });
+      if (
+        !Number.isInteger(body.pid) ||
+        body.pid <= 0 ||
+        body.pid > 2147483647
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "pid 无效",
+        });
+      if (
+        body.label !== undefined &&
+        (typeof body.label !== "string" || body.label.length > 200)
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "label 无效",
+        });
+      if (
+        body.latticeVersion !== undefined &&
+        (typeof body.latticeVersion !== "string" ||
+          body.latticeVersion.length > 64)
+      )
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "latticeVersion 无效",
+        });
+      const validated = validateLivePackPaths(
+        body.gameDir,
+        body.packDir,
+        fsModule,
+        pathModule,
+      );
+      if (!validated.ok)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-pack-dir", message: validated.message,
+        });
+      sweepConnections();
+      if (connections.size >= maxConnections)
+        return jsonRespond(res, 503, {
+          ok: false,
+          reason: "server-busy",
+          message: "Blockbench 插件连接数量已达上限，请关闭部分游戏客户端",
+        });
+      const label =
+        typeof body.label === "string" && body.label.trim()
+          ? body.label.trim()
+          : "Minecraft 客户端";
+      let inheritedActive = false;
+      for (const existing of [...connections.values()]) {
+        if (
+          existing.realGameDir === validated.realGameDir ||
+          existing.gameDir === validated.normGameDir ||
+          (existing.pid === body.pid && !pidAlive(existing.pid))
+        ) {
+          if (activeConnectionId === existing.connectionId)
+            inheritedActive = true;
+          removeConnection(existing.connectionId, {
+            silent: true,
+            noPromote: true,
+            expired: true,
+          });
+        }
+      }
+      if (activeConnectionId && !connections.has(activeConnectionId))
+        activeConnectionId = null;
+      const conn = {
+        connectionId: `conn-${(connectionSeq += 1)}-${randomToken()}`,
+        sessionId: body.sessionId,
+        pid: body.pid,
+        gameDir: validated.normGameDir,
+        packDir: validated.normPackDir,
+        realGameDir: validated.realGameDir,
+        realPackDir: validated.realPackDir,
+        label,
+        latticeVersion:
+          typeof body.latticeVersion === "string" ? body.latticeVersion : "",
+        protocol: 1,
+        connectedAt: clock(),
+        lastSeen: clock(),
+        online: true,
+        seq: 0,
+        events: [],
+        pendingPoll: null,
+        report: {
+          playerInWorld: false,
+          mounted: false,
+          lastMarkerGeneration: null,
+          completedReloads: 0,
+          lastError: null,
+        },
+      };
+      let active = false;
+      if (inheritedActive) active = true;
+      else if (!activeConnectionId) {
+        const preference =
+          typeof options.getPreferredGameDir === "function"
+            ? options.getPreferredGameDir()
+            : null;
+        if (connections.size === 0) active = true;
+        else if (
+          preference &&
+          (preference === validated.realGameDir ||
+            preference === validated.normGameDir)
+        )
+          active = true;
+      }
+      connections.set(conn.connectionId, conn);
+      if (active) activeConnectionId = conn.connectionId;
+      emitChange();
+      return jsonRespond(res, 200, {
+        ok: true,
+        protocol: 1,
+        pluginId,
+        connectionId: conn.connectionId,
+        active,
+        pollTimeoutMs,
+      });
+    }
+    function handleEvents(req, res, url) {
+      const connectionId = url.searchParams.get("connectionId");
+      if (!connectionId)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "缺少 connectionId",
+        });
+      const conn = connections.get(connectionId);
+      if (!conn)
+        return jsonRespond(res, 404, {
+          ok: false,
+          reason: "unknown-connection",
+          message: "连接已失效，请重新 connect",
+        });
+      conn.lastSeen = clock();
+      let since = Number.parseInt(url.searchParams.get("since") || "0", 10);
+      if (!Number.isFinite(since) || since < 0) since = 0;
+      let wait = Number.parseInt(
+        url.searchParams.get("wait") || String(pollTimeoutMs),
+        10,
+      );
+      if (!Number.isFinite(wait) || wait < 0) wait = 0;
+      wait = Math.min(wait, pollTimeoutMs);
+      if (conn.pendingPoll)
+        return jsonRespond(res, 400, {
+          ok: false,
+          reason: "invalid-request",
+          message: "该连接已有挂起的长轮询请求",
+        });
+      if (wait === 0 || conn.events.some((event) => event.seq > since))
+        return deliverPoll(conn, res, since);
+      const entry = { res, since, timer: null };
+      entry.timer = setTimeout(() => {
+        if (conn.pendingPoll === entry) {
+          conn.pendingPoll = null;
+          deliverPoll(conn, res, since);
+        }
+      }, wait);
+      if (entry.timer && typeof entry.timer.unref === "function")
+        entry.timer.unref();
+      conn.pendingPoll = entry;
+      res.on("close", () => {
+        if (conn.pendingPoll === entry && !res.writableEnded) {
+          clearTimeout(entry.timer);
+          conn.pendingPoll = null;
+          removeConnection(conn.connectionId, { reason: "poll-closed" });
+        }
+      });
+    }
+    function handleStatus(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      const conn =
+        typeof body.connectionId === "string"
+          ? connections.get(body.connectionId)
+          : null;
+      if (!conn)
+        return jsonRespond(res, 404, {
+          ok: false,
+          reason: "unknown-connection",
+          message: "连接已失效，请重新 connect",
+        });
+      conn.lastSeen = clock();
+      conn.report = {
+        playerInWorld: !!body.playerInWorld,
+        mounted: !!body.mounted,
+        lastMarkerGeneration:
+          typeof body.lastMarkerGeneration === "string"
+            ? body.lastMarkerGeneration.slice(0, 200)
+            : null,
+        completedReloads: Number.isFinite(body.completedReloads)
+          ? Math.max(0, Math.floor(body.completedReloads))
+          : 0,
+        lastError:
+          body.lastError == null ? null : String(body.lastError).slice(0, 500),
+      };
+      emitChange();
+      return jsonRespond(res, 200, {
+        ok: true,
+        active: activeConnectionId === conn.connectionId,
+      });
+    }
+    function handleDisconnect(body, res) {
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "请求体必须是 JSON 对象",
+        });
+      if (typeof body.connectionId !== "string" || !body.connectionId)
+        return jsonRespond(res, 400, {
+          ok: false, reason: "invalid-request", message: "缺少 connectionId",
+        });
+      if (connections.has(body.connectionId))
+        removeConnection(body.connectionId, {
+          reason: typeof body.reason === "string" ? body.reason : "disconnect",
+          expired: true,
+        });
+      return jsonRespond(res, 200, { ok: true });
+    }
+    function handleRequest(req, res) {
+      let timeoutSet = false;
+      const setReqTimeout = (ms) => {
+        if (timeoutSet) return;
+        timeoutSet = true;
+        try {
+          req.setTimeout(ms, () => {
+            if (!res.writableEnded)
+              jsonRespond(res, 408, {
+                ok: false, reason: "timeout", message: "请求超时",
+              });
+            try { req.destroy(); } catch {}
+          });
+        } catch {}
+      };
+      const fail = (status, reason, message) =>
+        jsonRespond(res, status, { ok: false, reason, message });
+      try {
+        const remote = req.socket && req.socket.remoteAddress;
+        if (!isLoopbackAddress(remote)) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(403, "forbidden-origin", "仅允许本机回环地址访问");
+        }
+        if (!hostAllowed(req.headers && req.headers.host)) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            403,
+            "forbidden-host",
+            `Host 校验失败：仅接受 ${hostLabel()}`,
+          );
+        }
+        if (
+          req.headers &&
+          (req.headers.origin !== undefined || req.headers.referer !== undefined)
+        ) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            403,
+            "forbidden-origin",
+            "拒绝带 Origin/Referer 的浏览器跨站请求",
+          );
+        }
+        let url;
+        try {
+          url = new URL(req.url || "/", `http://${host}`);
+        } catch {
+          setReqTimeout(requestTimeoutMs);
+          return fail(400, "invalid-request", "请求地址无效");
+        }
+        const protocolHeader =
+          req.headers && req.headers["x-lattice-protocol"];
+        if (protocolHeader === undefined) {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            400,
+            "invalid-request",
+            "缺少 X-Lattice-Protocol: 1 请求头",
+          );
+        }
+        if (String(protocolHeader) !== "1") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            426,
+            "protocol-mismatch",
+            "Blockbench 插件 Lattice 协议版本不兼容，请更新插件/模组",
+          );
+        }
+        if (req.method === "GET") {
+          if (url.pathname === "/api/v1/events") {
+            setReqTimeout(longPollTimeoutMs);
+            return handleEvents(req, res, url);
+          }
+          setReqTimeout(requestTimeoutMs);
+          return fail(404, "not-found", "接口不存在");
+        }
+        if (req.method !== "POST") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(405, "method-not-allowed", "不支持的请求方法");
+        }
+        const contentType = String(
+          (req.headers && req.headers["content-type"]) || "",
+        )
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        if (contentType !== "application/json") {
+          setReqTimeout(requestTimeoutMs);
+          return fail(
+            400,
+            "invalid-request",
+            "Content-Type 必须为 application/json",
+          );
+        }
+        setReqTimeout(requestTimeoutMs);
+        if (url.pathname === "/api/v1/connect")
+          return readJsonBody(req, res, (body) => handleConnect(body, res));
+        if (url.pathname === "/api/v1/status")
+          return readJsonBody(req, res, (body) => handleStatus(body, res));
+        if (url.pathname === "/api/v1/disconnect")
+          return readJsonBody(req, res, (body) => handleDisconnect(body, res));
+        return fail(404, "not-found", "接口不存在");
+      } catch {
+        try { fail(500, "internal-error", "插件内部错误"); } catch {}
+      }
+    }
+    function start(portOverride) {
+      let targetPort = port;
+      if (portOverride !== undefined) {
+        try {
+          targetPort = normalizeServerPort(portOverride);
+        } catch (error) {
+          listenError = {
+            code: "EINVAL",
+            message: String(error.message || error),
+          };
+          emitChange();
+          return Promise.resolve({
+            ok: false,
+            error: listenError,
+            host,
+            port: getPort(),
+          });
+        }
+        port = targetPort;
+      }
+      if (currentServer && listening)
+        return Promise.resolve({
+          ok: true,
+          host,
+          port: getPort(),
+          address: `${host}:${getPort()}`,
+        });
+      if (listenPromise) return listenPromise;
+      listenError = null;
+      const server = httpModule.createServer(handleRequest);
+      currentServer = server;
+      server.on("clientError", (_error, socket) => {
+        try {
+          socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        } catch {}
+      });
+      listenPromise = new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          listenPromise = null;
+          resolve(result);
+        };
+        const onError = (error) => {
+          listening = false;
+          boundPort = null;
+          listenError = describeLiveListenError(error, targetPort);
+          if (currentServer === server) currentServer = null;
+          try {
+            server.close();
+          } catch {}
+          stopSweep();
+          emitChange();
+          finish({
+            ok: false,
+            error: listenError,
+            host,
+            port: targetPort,
+          });
+        };
+        server.once("error", onError);
+        server.listen(targetPort, host, () => {
+          server.removeListener("error", onError);
+          server.on("error", (error) => {
+            listenError = describeLiveListenError(error, getPort());
+            emitChange();
+          });
+          listening = true;
+          listenError = null;
+          const address = server.address();
+          boundPort =
+            address && typeof address === "object" ? address.port : targetPort;
+          if (targetPort === 0) port = boundPort;
+          startSweep();
+          emitChange();
+          finish({
+            ok: true,
+            host,
+            port: boundPort,
+            address: `${host}:${boundPort}`,
+          });
+        });
+      });
+      return listenPromise;
+    }
+    function stop() {
+      stopSweep();
+      for (const conn of [...connections.values()]) {
+        addEvent(conn, {
+          type: "detach",
+          reason: "plugin-closed",
+          message: "与 Blockbench 的自动同步已断开（Blockbench 已关闭）",
+        });
+        wake(conn);
+      }
+      const server = currentServer;
+      currentServer = null;
+      listening = false;
+      boundPort = null;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          connections.clear();
+          activeConnectionId = null;
+          listenError = null;
+          emitChange();
+          resolve();
+        };
+        if (!server) {
+          finish();
+          return;
+        }
+        try {
+          server.close(() => finish());
+        } catch {
+          finish();
+        }
+        try {
+          if (typeof server.closeIdleConnections === "function")
+            server.closeIdleConnections();
+        } catch {}
+        const timer = setTimeout(() => {
+          try {
+            if (typeof server.closeAllConnections === "function")
+              server.closeAllConnections();
+          } catch {}
+          finish();
+        }, 100);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      });
+    }
+    function restart(newPort) {
+      if (newPort !== undefined) {
+        try {
+          port = normalizeServerPort(newPort);
+        } catch (error) {
+          const failed = {
+            code: "EINVAL",
+            message: String(error.message || error),
+          };
+          listenError = failed;
+          emitChange();
+          return Promise.resolve({
+            ok: false,
+            error: failed,
+            host,
+            port: getPort(),
+          });
+        }
+      }
+      return stop().then(() => start());
+    }
+    const controller = {
+      start,
+      stop,
+      restart,
+      setActive,
+      switchActive: setActive,
+      getSnapshot,
+      getConnections() {
+        return getSnapshot().connections;
+      },
+      getActiveConnection() {
+        const conn = activeConnectionId
+          ? connections.get(activeConnectionId)
+          : null;
+        if (!conn) return null;
+        return {
+          connectionId: conn.connectionId,
+          label: conn.label,
+          gameDir: conn.gameDir,
+          packDir: conn.packDir,
+          realPackDir: conn.realPackDir,
+          pid: conn.pid,
+          sessionId: conn.sessionId,
+        };
+      },
+      pushPublish,
+      sweep: sweepConnections,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      get listening() {
+        return listening;
+      },
+      get port() {
+        return getPort();
+      },
+      get requestedPort() {
+        return port;
+      },
+      get error() {
+        return listenError;
+      },
+      get pluginId() {
+        return pluginId;
+      },
+      get activeConnectionId() {
+        return activeConnectionId;
+      },
+      get host() {
+        return host;
+      },
+    };
+    return controller;
+  }
+  function createLiveSyncSession(options = {}) {
+    const getProjects =
+        typeof options.getProjects === "function" ? options.getProjects : () => [],
+      getGameIdOverride =
+        typeof options.getGameIdOverride === "function"
+          ? options.getGameIdOverride
+          : null,
+      isDesktop =
+        typeof options.isDesktop === "function" ? options.isDesktop : () => true,
+      configuredServer = options.server || null,
+      getServer =
+        typeof options.getServer === "function"
+          ? options.getServer
+          : () => configuredServer,
+      getFs =
+        typeof options.getFs === "function"
+          ? options.getFs
+          : () => safeNodeRequire("fs"),
+      getPath =
+        typeof options.getPath === "function"
+          ? options.getPath
+          : () => safeNodeRequire("path");
+    const listeners = new Set(),
+      runtimes = new Map(),
+      meta = new Map();
+    let boundServer = null,
+      lastActiveId = null,
+      notifying = false,
+      disposed = false,
+      unsubscribeServer = null;
+    const currentServer = () => {
+      try {
+        return getServer() || null;
+      } catch {
+        return null;
+      }
+    };
+    const keyOf = (project, index) => {
+      if (!project) return `index:${index}`;
+      if (project.uuid != null && project.uuid !== "") return `uuid:${project.uuid}`;
+      if (project.save_path) return `path:${project.save_path}`;
+      return project;
+    };
+    function emit() {
+      if (notifying || disposed) return;
+      notifying = true;
+      try {
+        for (const listener of [...listeners]) {
+          try {
+            listener();
+          } catch (error) {
+            try { console.error("[Lattice live sync]", error); } catch {}
+          }
+        }
+      } finally {
+        notifying = false;
+      }
+    }
+    function bindServer() {
+      if (disposed) return null;
+      const server = currentServer();
+      if (server === boundServer) return server;
+      const previous = boundServer;
+      if (unsubscribeServer) {
+        try {
+          unsubscribeServer();
+        } catch {}
+        unsubscribeServer = null;
+      }
+      boundServer = server;
+      lastActiveId = server ? server.activeConnectionId || null : null;
+      if (server && typeof server.subscribe === "function") {
+        unsubscribeServer = server.subscribe(() => {
+          if (syncActive()) emit();
+        });
+      }
+      if (previous !== server) {
+        for (const [key, runtime] of runtimes)
+          runtimes.set(key, applySyncEvent(runtime, { type: "target-changed" }));
+      }
+      return server;
+    }
+    function syncActive() {
+      const server = bindServer();
+      if (!server) return false;
+      const active = server.activeConnectionId || null;
+      if (active === lastActiveId) return false;
+      lastActiveId = active;
+      for (const [key, runtime] of runtimes)
+        runtimes.set(key, applySyncEvent(runtime, { type: "target-changed" }));
+      return true;
+    }
+    function refreshState() {
+      const projects = getProjects() || [];
+      const entries = resolveProjectResources(
+        projects,
+        getGameIdOverride ? { gameIdFor: getGameIdOverride } : undefined,
+      );
+      const present = new Set();
+      for (let i = 0; i < projects.length; i++) present.add(keyOf(projects[i], i));
+      for (const key of [...runtimes.keys()]) {
+        if (!present.has(key)) {
+          runtimes.delete(key);
+          meta.delete(key);
+        }
+      }
+      for (let i = 0; i < projects.length; i++) {
+        const project = projects[i],
+          mapping = entries[i],
+          key = keyOf(project, i);
+        if (!runtimes.has(key)) {
+          runtimes.set(key, createSyncRuntime());
+          meta.set(key, {
+            resource: mapping.ok ? mapping.resource : null,
+            targetId: null,
+          });
+        }
+        const runtime = runtimes.get(key),
+          info = meta.get(key),
+          resource = mapping.ok ? mapping.resource : null;
+        if (info.resource !== resource) {
+          if (!runtime.busy) {
+            const next = applySyncEvent(runtime, { type: "resource-changed" });
+            if (
+              next.status !== runtime.status ||
+              next.busy !== runtime.busy ||
+              next.error !== runtime.error
+            ) {
+              runtimes.set(key, next);
+            }
+          }
+          info.resource = resource;
+        }
+      }
+      syncActive();
+      return { projects, entries };
+    }
+    function buildView() {
+      const server = bindServer();
+      const { projects, entries } = refreshState();
+      return {
+        projects: projects.map((project, index) => ({
+          key: keyOf(project, index),
+          project,
+          mapping: entries[index],
+          runtime: runtimes.get(keyOf(project, index)) || createSyncRuntime(),
+        })),
+        activeConnection: server ? server.getActiveConnection() : null,
+        connections: server ? server.getSnapshot().connections : [],
+        server: server ? server.getSnapshot() : null,
+      };
+    }
+    function validateProjectForSync(project, mapping) {
+      if (!isDesktop())
+        throw Error("自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）");
+      if (!project || typeof project !== "object") throw Error("工程无效");
+      if (!project.save_path)
+        throw Error("请先保存工程为 .bbmodel 文件后再同步");
+      if (!/\.bbmodel$/i.test(project.save_path))
+        throw Error("新默认模式仅支持 .bbmodel 工程；Java/Bedrock 请使用高级手动模式");
+      if (project.saved !== true)
+        throw Error("工程有未保存修改，请先保存后再同步");
+      if (!mapping) throw Error("无法计算工程映射名");
+      if (mapping.error) throw Error(mapping.error);
+      if (!mapping.resource) throw Error("无法计算工程资源 ID");
+    }
+    function requireActiveTarget() {
+      const server = bindServer();
+      if (!server || !server.listening)
+        throw Error("本机同步服务未启动：请检查插件端口设置与端口占用情况");
+      const target = server.getActiveConnection();
+      if (target) return target;
+      const list = server.getConnections();
+      if (!list.length)
+        throw Error("未连接游戏客户端：请确认已在游戏中执行 /lattice_models live start，且端口与插件一致");
+      throw Error("当前没有活动的游戏客户端：请在 Blockbench 连接列表点击“设为活动”后再同步");
+    }
+    function readProjectModel(project) {
+      const fsModule = getFs(), pathModule = getPath();
+      if (!fsModule || !pathModule)
+        throw Error("无法读取本地文件（桌面环境不可用）");
+      let text;
+      try {
+        text = fsModule.readFileSync(project.save_path, "utf8");
+      } catch {
+        throw Error(`无法读取工程文件：${project.save_path}（请确认文件已保存且可读取）`);
+      }
+      let model;
+      try {
+        model = JSON.parse(text);
+      } catch (error) {
+        throw Error(`工程文件不是有效的 JSON：${error.message}`);
+      }
+      if (!model || typeof model !== "object" || Array.isArray(model))
+        throw Error("工程文件不是有效的 .bbmodel JSON 对象");
+      const extension = readExtension(model, "bbmodel");
+      if (extension !== undefined) {
+        try {
+          validate(extension);
+        } catch (error) {
+          throw Error(`Lattice 组件校验失败：${error.message}`);
+        }
+      }
+      return model;
+    }
+    function assertTargetStillSafe(target) {
+      const server = currentServer();
+      const current = server && server.getActiveConnection();
+      if (!current || current.connectionId !== target.connectionId)
+        throw Error("目标客户端已变化，请重新同步");
+      const fsModule = getFs();
+      let real;
+      try {
+        if (!fsModule) throw Error("missing fs");
+        if (typeof fsModule.realpathSync === "function")
+          real = fsModule.realpathSync(target.packDir);
+        else {
+          const pathModule = getPath();
+          if (
+            livePathHasSymlink(
+              fsModule,
+              pathModule,
+              target.gameDir,
+              target.packDir,
+            )
+          )
+            throw Error("symlink");
+          real = liveRealpath(fsModule, pathModule, target.packDir);
+        }
+      } catch {
+        throw Error("目标资源包目录不可访问：请确认游戏已创建 resourcepacks/lattice_live 后重新连接");
+      }
+      if (real !== target.realPackDir)
+        throw Error("目标资源包目录已变化（可能被符号链接替换），请重新连接游戏后再同步");
+    }
+    function performSync(project, mapping) {
+      validateProjectForSync(project, mapping);
+      const target = requireActiveTarget();
+      const model = readProjectModel(project);
+      assertTargetStillSafe(target);
+      const fsModule = getFs(), pathModule = getPath();
+      const published = writeLivePackEx(
+        fsModule,
+        pathModule,
+        { directory: target.realPackDir, resource: mapping.resource },
+        model,
+      );
+      const activeServer = currentServer();
+      if (activeServer && activeServer.pushPublish)
+        activeServer.pushPublish(
+          target.connectionId,
+          mapping.resource,
+          published.generation,
+        );
+      return { ...published, connectionId: target.connectionId };
+    }
+    function setAuto(project, value) {
+      const { projects } = refreshState();
+      const index = projects.indexOf(project);
+      if (index < 0) throw Error("工程已关闭，无法修改同步设置");
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      runtime = applySyncEvent(runtime, { type: "auto", value: !!value });
+      runtimes.set(key, runtime);
+      emit();
+      return { ...runtime };
+    }
+    function manualSync(project) {
+      const state = refreshState();
+      const projects = state.projects,
+        index = projects.indexOf(project);
+      if (index < 0) return { ok: false, error: "工程已关闭，无法同步" };
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      if (runtime.busy)
+        return { ok: false, error: "该工程正在同步中", status: runtime.status };
+      runtime = applySyncEvent(runtime, { type: "manual-start" });
+      runtimes.set(key, runtime);
+      const mapping = state.entries[index];
+      try {
+        const result = performSync(project, mapping);
+        const info = meta.get(key) || {};
+        info.resource = mapping.resource || info.resource;
+        info.targetId = result.connectionId;
+        meta.set(key, info);
+        runtime = applySyncEvent(runtime, { type: "manual-success" });
+        runtimes.set(key, runtime);
+        emit();
+        return {
+          ok: true,
+          resource: result.resource,
+          generation: result.generation,
+          path: result.path,
+          status: runtime.status,
+        };
+      } catch (error) {
+        const message = String((error && error.message) || error || "同步失败");
+        runtime = applySyncEvent(runtime, {
+          type: "manual-failure",
+          error: message,
+        });
+        runtimes.set(key, runtime);
+        emit();
+        return { ok: false, error: message, status: runtime.status };
+      }
+    }
+    function autoSyncProject(project) {
+      const state = refreshState();
+      const projects = state.projects,
+        index = projects.indexOf(project);
+      if (index < 0) return { ok: false, skipped: "project-closed" };
+      const key = keyOf(project, index);
+      let runtime = runtimes.get(key) || createSyncRuntime();
+      if (!runtime.auto) return { ok: false, skipped: "auto-off" };
+      if (runtime.busy)
+        return { ok: false, skipped: "busy", status: runtime.status };
+      runtime = applySyncEvent(runtime, { type: "auto-start" });
+      runtimes.set(key, runtime);
+      const mapping = state.entries[index];
+      try {
+        const result = performSync(project, mapping);
+        const info = meta.get(key) || {};
+        info.resource = mapping.resource || info.resource;
+        info.targetId = result.connectionId;
+        meta.set(key, info);
+        runtime = applySyncEvent(runtime, { type: "auto-success" });
+        runtimes.set(key, runtime);
+        emit();
+        return {
+          ok: true,
+          resource: result.resource,
+          generation: result.generation,
+          path: result.path,
+          status: runtime.status,
+        };
+      } catch (error) {
+        const message = String((error && error.message) || error || "自动同步失败");
+        runtime = applySyncEvent(runtime, {
+          type: "auto-failure",
+          error: message,
+        });
+        runtimes.set(key, runtime);
+        emit();
+        return { ok: false, error: message, status: runtime.status };
+      }
+    }
+    function onSaved(input, maybePath) {
+      let project = null, path = null;
+      if (input && typeof input === "object") {
+        project = input.project || input;
+        path = maybePath || input.path || null;
+      } else if (typeof input === "string") path = input;
+      refreshState();
+      const projects = getProjects() || [];
+      let matched = null;
+      if (project && projects.includes(project)) matched = project;
+      if (!matched && path)
+        matched =
+          projects.find(
+            (p) => p && (p.save_path === path || p.export_path === path),
+          ) || null;
+      if (!matched) return { ok: false, skipped: "project-not-open" };
+      if (matched.saved !== true) return { ok: false, skipped: "unsaved" };
+      const index = projects.indexOf(matched),
+        runtime = runtimes.get(keyOf(matched, index));
+      if (!runtime || !runtime.auto) return { ok: false, skipped: "auto-off" };
+      return autoSyncProject(matched);
+    }
+    function batchSync() {
+      const state = refreshState();
+      const projects = state.projects,
+        entries = state.entries;
+      const targets = [];
+      for (let i = 0; i < projects.length; i++) {
+        const key = keyOf(projects[i], i),
+          runtime = runtimes.get(key);
+        if (runtime && runtime.enabled)
+          targets.push({ project: projects[i], mapping: entries[i], key });
+      }
+      if (!targets.length) {
+        emit();
+        return {
+          ok: true,
+          results: [],
+          message: "没有已启用的工程：请先在工程行点击“立即同步”或勾选“开启自动同步”",
+        };
+      }
+      let activeTarget = null, activeError = null;
+      try {
+        activeTarget = requireActiveTarget();
+      } catch (error) {
+        activeError = String((error && error.message) || error);
+      }
+      const results = [];
+      if (activeError) {
+        for (const target of targets) {
+          let runtime = runtimes.get(target.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, { type: "manual-start" });
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: activeError,
+          });
+          runtimes.set(target.key, runtime);
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: activeError,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: activeError };
+      }
+      const prepared = [];
+      for (const target of targets) {
+        let runtime = runtimes.get(target.key) || createSyncRuntime();
+        if (runtime.busy) {
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: "该工程正在同步中",
+            status: runtime.status,
+          });
+          continue;
+        }
+        runtime = applySyncEvent(runtime, { type: "manual-start" });
+        runtimes.set(target.key, runtime);
+        try {
+          validateProjectForSync(target.project, target.mapping);
+          const model = readProjectModel(target.project);
+          const activeServer = currentServer();
+          const current = activeServer && activeServer.getActiveConnection();
+          if (!current || current.connectionId !== activeTarget.connectionId)
+            throw Error("目标客户端已变化，请重新同步");
+          prepared.push({ ...target, model });
+        } catch (error) {
+          const message = String((error && error.message) || error);
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(target.key, runtime);
+          results.push({
+            uuid: target.project && target.project.uuid != null ? target.project.uuid : null,
+            key: target.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+      }
+      if (!prepared.length) {
+        emit();
+        return { ok: false, results };
+      }
+      let targetChangedMessage = null;
+      try {
+        assertTargetStillSafe(activeTarget);
+      } catch (error) {
+        targetChangedMessage = String((error && error.message) || error);
+      }
+      if (targetChangedMessage) {
+        const message = targetChangedMessage;
+        for (const item of prepared) {
+          let runtime = runtimes.get(item.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(item.key, runtime);
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: message };
+      }
+      let batch;
+      try {
+        const fsModule = getFs(), pathModule = getPath();
+        batch = writeLivePackBatchEx(
+          fsModule,
+          pathModule,
+          activeTarget.realPackDir,
+          prepared.map((item) => ({
+            resource: item.mapping.resource,
+            model: item.model,
+          })),
+        );
+      } catch (error) {
+        const message = String((error && error.message) || error || "写入失败");
+        for (const item of prepared) {
+          let runtime = runtimes.get(item.key) || createSyncRuntime();
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          runtimes.set(item.key, runtime);
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        emit();
+        return { ok: false, results, error: message };
+      }
+      let lastSuccess = null;
+      for (let i = 0; i < prepared.length; i++) {
+        const item = prepared[i],
+          writeResult = batch.results[i];
+        let runtime = runtimes.get(item.key) || createSyncRuntime();
+        if (writeResult && writeResult.ok) {
+          const info = meta.get(item.key) || {};
+          info.resource = item.mapping.resource;
+          info.targetId = activeTarget.connectionId;
+          meta.set(item.key, info);
+          runtime = applySyncEvent(runtime, { type: "manual-success" });
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: true,
+            resource: item.mapping.resource,
+            generation: writeResult.generation,
+            path: writeResult.path,
+            status: runtime.status,
+          });
+          lastSuccess = writeResult;
+        } else {
+          const message = (writeResult && writeResult.error) || "写入失败";
+          runtime = applySyncEvent(runtime, {
+            type: "manual-failure",
+            error: message,
+          });
+          results.push({
+            uuid: item.project && item.project.uuid != null ? item.project.uuid : null,
+            key: item.key,
+            ok: false,
+            error: message,
+            status: runtime.status,
+          });
+        }
+        runtimes.set(item.key, runtime);
+      }
+      const activeServer = currentServer();
+      if (lastSuccess && activeServer && activeServer.pushPublish)
+        activeServer.pushPublish(
+          activeTarget.connectionId,
+          lastSuccess.resource,
+          lastSuccess.generation,
+        );
+      emit();
+      return { ok: results.every((result) => result.ok), results };
+    }
+    function closeProject(project) {
+      let removed = false;
+      const uuid = project && project.uuid;
+      for (const key of [...runtimes.keys()]) {
+        if (
+          key === project ||
+          (uuid != null && key === `uuid:${uuid}`) ||
+          (project && project.save_path && key === `path:${project.save_path}`)
+        ) {
+          runtimes.delete(key);
+          meta.delete(key);
+          removed = true;
+        }
+      }
+      if (removed) emit();
+      return removed;
+    }
+    function dispose() {
+      disposed = true;
+      if (unsubscribeServer) unsubscribeServer();
+      unsubscribeServer = null;
+      boundServer = null;
+      listeners.clear();
+      runtimes.clear();
+      meta.clear();
+    }
+    return {
+      getView: buildView,
+      refresh: refreshState,
+      setAuto,
+      manualSync,
+      autoSyncProject,
+      onSaved,
+      batchSync,
+      closeProject,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose,
+      get server() {
+        return currentServer();
+      },
+      isAuto(project) {
+        const projects = getProjects() || [];
+        const index = projects.indexOf(project);
+        if (index < 0) return false;
+        const runtime = runtimes.get(keyOf(project, index));
+        return !!(runtime && runtime.auto);
+      },
+    };
+  }
+  const LATTICE_SPOT_ANGLE_MAX = 89;
+  const LATTICE_FORM_PATCH = Symbol("latticeFormPatch");
   const api = {
     validate,
     applyComponentBatch,
     writeLivePack,
+    writeLivePackEx,
+    writeLivePackBatchEx,
+    resolveProjectResource,
+    parseLiveResource,
+    normalizeLiveGameId,
+    resolveProjectResources,
+    createSyncRuntime,
+    applySyncEvent,
+    LIVE_STATUS,
+    LIVE_DEFAULT_PORT,
+    validateLivePort,
+    formatLiveStartCommand,
+    validateLivePackPaths,
+    createLiveSyncServer,
+    createLiveSyncSession,
+    sha1Hex,
     solveCCD,
     springStep,
     particleState,
@@ -2120,6 +4594,18 @@
     attachExtension,
     boneHandleProfile,
     lightTint,
+    lightPreviewShape,
+    lightWireframePositions,
+    latticeLightFormValues,
+    latticeEmitterFormValues,
+    applyLatticeLightForm,
+    applyLatticeLightPatch,
+    applyLatticeEmitterForm,
+    applyLatticeEmitterPatch,
+    mergeLatticeLightProperty,
+    mergeLatticeEmitterProperty,
+    LATTICE_FORM_PATCH,
+    lightWireframeSignature,
     createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
     appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
@@ -2138,6 +4624,234 @@
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
+  // Lights and emitters are edited in Blockbench's native "Element" panel:
+  // each registered Locator property hosts a nested native InputForm via a
+  // custom FormElement type. No bespoke dialogs or custom styling.
+  const LIGHT_KNOWN_FIELDS = new Set([
+    "enabled", "type", "color", "intensity", "range", "width", "height",
+    "two_sided", "inner_angle", "outer_angle", "shadows", "density",
+    "anisotropy", "temperature", "use_temperature",
+  ]);
+  const LIGHT_TYPE_FIELDS = {
+    point: new Set(["enabled", "type", "color", "intensity", "range"]),
+    area: new Set(["enabled", "type", "color", "intensity", "range", "width", "height", "two_sided"]),
+    volumetric: new Set(["enabled", "type", "color", "intensity", "range", "density", "anisotropy"]),
+    spot: new Set(["enabled", "type", "color", "intensity", "range", "inner_angle", "outer_angle", "shadows", "density", "anisotropy"]),
+  };
+  function formColorValue(value, fallback) {
+    if (value && typeof value === "object" && typeof value.toHexString === "function")
+      return value.toHexString();
+    if (typeof value === "string" && value) return value;
+    return fallback;
+  }
+  function latticeLightFormValues(light = {}) {
+    return {
+      enabled: light.enabled !== false,
+      type: light.type ?? "point",
+      color: light.color ?? "#ffffff",
+      use_temperature: light.temperature !== undefined,
+      temperature: light.temperature ?? 6500,
+      intensity: light.intensity ?? 4,
+      range: light.range ?? 256,
+      width: light.width ?? 16,
+      height: light.height ?? 16,
+      two_sided: !!light.two_sided,
+      inner_angle: light.inner_angle ?? 15,
+      outer_angle: light.outer_angle ?? 25,
+      shadows: light.shadows !== false,
+      density: light.density ?? 0.08,
+      anisotropy: light.anisotropy ?? 0,
+    };
+  }
+  // Form results are recognizable by the form-only `use_temperature` key;
+  // stored/undo objects never carry it.
+  function clampSpotAngle(value, min, max, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, number));
+  }
+  function applyLatticeLightForm(current, form) {
+    const type = form.type ?? "point",
+      allowed = LIGHT_TYPE_FIELDS[type] || LIGHT_TYPE_FIELDS.point,
+      next = {};
+    for (const key of Object.keys(current))
+      if (!LIGHT_KNOWN_FIELDS.has(key) || allowed.has(key)) next[key] = current[key];
+    next.enabled = form.enabled !== false;
+    next.type = type;
+    next.color = formColorValue(form.color, "#ffffff");
+    if (allowed.has("intensity")) next.intensity = form.intensity;
+    if (allowed.has("range")) next.range = form.range;
+    if (allowed.has("width")) next.width = form.width;
+    if (allowed.has("height")) next.height = form.height;
+    if (allowed.has("two_sided")) next.two_sided = !!form.two_sided;
+    if (allowed.has("outer_angle")) {
+      const outer = clampSpotAngle(
+        form.outer_angle,
+        0.001,
+        LATTICE_SPOT_ANGLE_MAX,
+        25,
+      );
+      next.outer_angle = outer;
+      if (allowed.has("inner_angle"))
+        next.inner_angle = clampSpotAngle(form.inner_angle, 0, outer, 15);
+    } else if (allowed.has("inner_angle")) {
+      next.inner_angle = clampSpotAngle(form.inner_angle, 0, LATTICE_SPOT_ANGLE_MAX, 15);
+    }
+    if (allowed.has("shadows")) next.shadows = !!form.shadows;
+    if (allowed.has("density")) next.density = form.density;
+    if (allowed.has("anisotropy")) next.anisotropy = form.anisotropy;
+    if (form.use_temperature) next.temperature = form.temperature;
+    return next;
+  }
+  // Apply only the form keys the user actually changed, relative to each
+  // element's own stored object. This keeps other fields of every selected
+  // element intact during native multi-selection editing.
+  function applyLatticeLightPatch(current, patch) {
+    const base =
+      current && typeof current === "object" && !Array.isArray(current)
+        ? current
+        : {};
+    const form = latticeLightFormValues(base);
+    if (patch && typeof patch === "object") {
+      if ("use_temperature" in patch)
+        form.use_temperature = !!patch.use_temperature;
+      if ("temperature" in patch) {
+        form.temperature = patch.temperature;
+        if (patch.use_temperature !== false) form.use_temperature = true;
+      }
+      for (const key of Object.keys(patch)) {
+        if (key === "use_temperature" || key === "temperature") continue;
+        if (key in form) form[key] = patch[key];
+      }
+    }
+    return applyLatticeLightForm(base, form);
+  }
+  function mergeLatticeLightProperty(instance, data) {
+    const incoming = data?.lattice_light;
+    if (incoming == undefined) return;
+    const formPatch = !!(
+      incoming &&
+      typeof incoming === "object" &&
+      incoming[LATTICE_FORM_PATCH]
+    );
+    const legacyForm =
+      !formPatch &&
+      incoming &&
+      typeof incoming === "object" &&
+      "use_temperature" in incoming;
+    if (formPatch || legacyForm) {
+      if (formPatch && Object.keys(incoming).length === 0) return;
+      // Form edits only update elements that are already lights. A plain
+      // Locator selected alongside a light must not become a light.
+      if (!isLatticeLightNode(instance)) return;
+      instance.lattice_light = formPatch
+        ? applyLatticeLightPatch(instance.lattice_light || {}, incoming)
+        : applyLatticeLightForm(instance.lattice_light || {}, incoming);
+      return;
+    }
+    instance.lattice_light = clone(incoming);
+  }
+  function latticeEmitterFormValues(emitter = {}) {
+    const p = emitter.particle || {};
+    return {
+      enabled: emitter.enabled !== false,
+      rate: emitter.rate ?? 20,
+      max_particles: emitter.max_particles ?? 256,
+      space: emitter.space ?? "world",
+      texture: p.texture ?? "",
+      lifetime: p.lifetime ?? 1,
+      speed: p.speed ?? 8,
+      spread: p.spread ?? 15,
+      size: p.size ?? 1,
+      color: p.color ?? "#ff8844",
+      gravity: p.gravity ?? [0, 0, 0],
+    };
+  }
+  // Form results are recognizable by the flat `lifetime` key; stored objects
+  // keep particle fields nested under `particle`.
+  function applyLatticeEmitterForm(current, form) {
+    const particle = { ...(current.particle || {}) };
+    particle.texture = form.texture ?? "";
+    particle.lifetime = form.lifetime;
+    particle.speed = form.speed;
+    particle.spread = form.spread;
+    particle.size = form.size;
+    particle.color = formColorValue(form.color, "#ff8844");
+    particle.gravity = form.gravity instanceof Array ? form.gravity.slice() : [0, 0, 0];
+    return {
+      ...current,
+      enabled: form.enabled !== false,
+      rate: form.rate,
+      max_particles: form.max_particles,
+      space: form.space ?? "world",
+      particle,
+    };
+  }
+  function applyLatticeEmitterPatch(current, patch) {
+    const base =
+      current && typeof current === "object" && !Array.isArray(current)
+        ? current
+        : {};
+    const form = latticeEmitterFormValues(base);
+    if (patch && typeof patch === "object") {
+      for (const key of Object.keys(patch))
+        if (key in form) form[key] = patch[key];
+    }
+    return applyLatticeEmitterForm(base, form);
+  }
+  function mergeLatticeEmitterProperty(instance, data) {
+    const incoming = data?.lattice_emitter;
+    if (incoming == undefined) return;
+    const formPatch = !!(
+      incoming &&
+      typeof incoming === "object" &&
+      incoming[LATTICE_FORM_PATCH]
+    );
+    const legacyForm =
+      !formPatch &&
+      incoming &&
+      typeof incoming === "object" &&
+      "lifetime" in incoming;
+    if (formPatch || legacyForm) {
+      if (formPatch && Object.keys(incoming).length === 0) return;
+      if (!isLatticeEmitterNode(instance)) return;
+      instance.lattice_emitter = formPatch
+        ? applyLatticeEmitterPatch(instance.lattice_emitter || {}, incoming)
+        : applyLatticeEmitterForm(instance.lattice_emitter || {}, incoming);
+      return;
+    }
+    instance.lattice_emitter = clone(incoming);
+  }
+  function isLatticeLightNode(node) {
+    const light = node && node.lattice_light;
+    return (
+      !!light &&
+      typeof light === "object" &&
+      (light.type !== undefined || Object.keys(light).length > 0)
+    );
+  }
+  function isLatticeEmitterNode(node) {
+    return !!(node && node.lattice_emitter && node.lattice_emitter.particle);
+  }
+  // Called with the node instance on merge/copy (always allow) and without
+  // arguments from the native element panel condition (gate on selection).
+  function latticeLightPanelCondition(ctx) {
+    if (ctx !== undefined && ctx !== null) return true;
+    return !!(
+      typeof Locator !== "undefined" &&
+      Locator.selected &&
+      Locator.selected.some(isLatticeLightNode)
+    );
+  }
+  function latticeEmitterPanelCondition(ctx) {
+    if (ctx !== undefined && ctx !== null) return true;
+    return !!(
+      typeof Locator !== "undefined" &&
+      Locator.selected &&
+      Locator.selected.some(isLatticeEmitterNode)
+    );
+  }
+
   if (typeof Plugin === "undefined") return;
   let actions = [],
     properties = [],
@@ -2336,8 +5050,8 @@
     for (const light of data.lights || []) {
       const parent = mapping.get(light.bone);
       let node = locatorList().find((entry) => entry.uuid === light.id);
-      if (!node) node = new Locator({name: light.name || "light", position: add(light.position, parent?.origin ?? [0, 0, 0]),
-        rotation: light.rotation}, light.id).addTo(parent || "root").init();
+      if (!node) node = new Locator({name: light.name || "light", position: add(light.position ?? [0, 0, 0], parent?.origin ?? [0, 0, 0]),
+        rotation: light.rotation ?? [0, 0, 0]}, light.id).addTo(parent || "root").init();
       node.lattice_light = clone(light);
     }
     Canvas.updateAll();
@@ -2385,24 +5099,40 @@
       attachExtension(event.model, data, "bedrock");
     } else attachExtension(event.model, data, kind);
   }
-  function editIk() {
-    enterConfigMode("ik");
-  }
   function editPhysics() {
     enterConfigMode("physics");
   }
   let configPanel,
     configMode = "ik",
+    panelTab = null,
+    panelTabShell = null,
     editor = null,
     picking = null,
     drag = null;
+  const stashedTabBodies = new Map();
   const modes = [],
-    configDisposers = [],
-    syncConfigs = new WeakMap();
+    configDisposers = [];
+  const LIVE_PORT_STORAGE_KEY = "lattice_live:port";
+  let liveSession = null,
+    liveServer = null,
+    liveSyncVue = null,
+    liveClientDialog = null,
+    livePanelParts = null,
+    livePanelTimer = null,
+    livePanelScheduled = false,
+    liveTempPort = null,
+    livePortDraft = null,
+    livePortMessage = null,
+    liveBatchMessage = null;
+  // Per-project "游戏内id" edits, validation errors and in-progress drafts are
+  // runtime-only (never persisted) and reset when the project closes.
+  const liveGameIdOverrides = new Map(),
+    liveGameIdErrors = new Map(),
+    liveGameIdDrafts = new Map();
   let panelState = { values: {}, fields: {}, bones: [] },
     selectionKey = "";
   const inConfigMode = () =>
-    !!Project && /^kasuga_(ik|physics)_mode$/.test(Modes.id);
+    !!Project && /^lattice_(ik|physics)_mode$/.test(Modes.id);
   const selectedBones = () =>
     (Group.multi_selected || []).filter((g) => !g.locked && g.export !== false);
   const configFields = {
@@ -2473,10 +5203,12 @@
     try {
       fn();
     } catch (error) {
-      if (configPanel)
-        configPanel.node.querySelector(".kasuga-status").textContent =
-          error.message;
-      else report(error);
+      const status = configPanel?.node?.querySelector?.(".lattice-status");
+      if (status) status.textContent = error.message;
+      else if (configPanel && livePanelParts) {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+      } else report(error);
     }
   }
   function currentField(bone, key, fallback) {
@@ -2516,7 +5248,7 @@
   const ikTreeState = new WeakMap();
   function createLibIk(existing = Project.lattice_metadata?.ik) {
     const project = Project, selected = selectedBones()[0];
-    const dialog = new Dialog("kasuga_lib_ik_create", {
+    const dialog = new Dialog("lattice_lib_ik_create", {
       title: "新建 lib IK · HINGE 链 + 独立 tip",
       form: {
         id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
@@ -2607,7 +5339,7 @@
     };
   }
   function mountCoordinateToolbar(parent, label, get, change, options = {}) {
-    const id = "kasuga_coordinate_" + ++coordinateSerial;
+    const id = "lattice_coordinate_" + ++coordinateSerial;
     const panel = configPanel || options.panel;
     if (!panel) throw Error("Lattice coordinate toolbar requires a Panel");
     const transaction = options.transaction || {
@@ -2621,7 +5353,7 @@
         node = slider.node;
       slider.disabled = disabled;
       if (!node) return;
-      const className = "kasuga-ik-coordinate-disabled";
+      const className = "lattice-ik-coordinate-disabled";
       if (node.classList) node.classList[disabled ? "add" : "remove"](className);
       else if (typeof node.className === "string") {
         const names = new Set(node.className.split(/\s+/).filter(Boolean));
@@ -2732,7 +5464,7 @@
   }
   function nativeVectorInput(parent, label, value, change, options = {}) {
     const node = element("div"),
-      id = "kasuga-coordinate-row-" + ++coordinateSerial;
+      id = "lattice-coordinate-row-" + ++coordinateSerial;
     node.dataset.coordinateRow = id;
     parent.append(node);
     let values = value.slice();
@@ -2833,7 +5565,7 @@
   // BarItem descriptions resolve through tl() with an empty default, so the host
   // tooltip text must be registered instead of passed as a literal.
   const IK_BAR_STRINGS = {
-    "kasuga_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
+    "lattice_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
   };
   const libIkAddState = { handlers: null, chainId: undefined, hinges: 0 };
   function ikAddStructure() {
@@ -2849,10 +5581,10 @@
   function createLibIkBar() {
     Language?.addTranslations?.("en", IK_BAR_STRINGS);
     // Same first-available-item rule as the outliner's add_element action.
-    const action = new Action("kasuga_ik_add", {
+    const action = new Action("lattice_ik_add", {
       name: "添加",
       icon: "add_2",
-      description: "kasuga_ik_add.desc",
+      description: "lattice_ik_add.desc",
       side_menu: new Menu(ikAddStructure),
       click() {
         for (const item of ikAddStructure()) {
@@ -2861,7 +5593,7 @@
         }
       },
     });
-    const toolbar = new Toolbar({ id: "kasuga_ik_add", children: [action] });
+    const toolbar = new Toolbar({ id: "lattice_ik_add", children: [action] });
     return { action, toolbar };
   }
   function disposeLibIkBar() {
@@ -2882,7 +5614,7 @@
   // Panel.addToolbar positions a toolbar after an anchor node, keeping it inside
   // this panel section instead of the panel's own subtree.
   function mountLibIkBar(host) {
-    const placeholder = host?.querySelector?.(".kasuga-ik-toolbar");
+    const placeholder = host?.querySelector?.(".lattice-ik-toolbar");
     if (!placeholder || !configPanel) return;
     const bar = (libIkBar ||= createLibIkBar()),
       anchorId = bar.toolbar.id + "_anchor",
@@ -2918,7 +5650,7 @@
   }
   function scrollIkNodeIntoView(key) {
     if (!key || typeof document === "undefined" || !document.getElementById) return false;
-    const node = document.getElementById("kasuga-ik-" + key);
+    const node = document.getElementById("lattice-ik-" + key);
     if (!node || typeof node.scrollIntoView !== "function") return false;
     node.scrollIntoView({ block: "nearest" });
     return true;
@@ -2971,6 +5703,138 @@
         else child.material?.dispose?.();
       });
       ikArrowOverlay = null;
+    }
+  }
+  // Always-on light range wireframes: pure line geometry (no faces), parented
+  // to the light locator's preview mesh so transforms and visibility follow it.
+  const LIGHT_WIREFRAME_COLOR = 0xff9d2e;
+  const lightWireframes = new Map();
+  function lightWireframeSignature(light) {
+    const l = light || {};
+    return [l.type ?? "point", l.range ?? 256, l.width ?? 16, l.height ?? 16,
+      l.inner_angle ?? 15, l.outer_angle ?? 25].join("|");
+  }
+  function lightWireframeCircle(positions, radius, center, plane, segments = 32) {
+    const [cx, cy, cz] = center;
+    const previous = [];
+    for (let i = 0; i <= segments; i++) {
+      const angle = (i % segments) / segments * Math.PI * 2;
+      const cos = Math.cos(angle) * radius,
+        sin = Math.sin(angle) * radius;
+      const point = plane === "z" ? [cx + cos, cy + sin, cz]
+        : plane === "x" ? [cx, cy + cos, cz + sin]
+        : [cx + cos, cy, cz + sin];
+      if (previous.length) positions.push(...previous, ...point);
+      previous.length = 0;
+      previous.push(...point);
+    }
+  }
+  function lightWireframePositions(light = {}) {
+    const positions = [],
+      type = light.type ?? "point",
+      range = Math.max(0.001, light.range ?? 256);
+    const ray = (from) => positions.push(0, 0, 0, ...from);
+    if (type === "spot") {
+      const outerAngle = clampSpotAngle(
+          light.outer_angle ?? 25,
+          0.001,
+          LATTICE_SPOT_ANGLE_MAX,
+          25,
+        ),
+        innerAngle = clampSpotAngle(
+          light.inner_angle ?? 15,
+          0,
+          outerAngle,
+          15,
+        ),
+        toRadians = (degrees) => Math.max(0.0001, degrees) * Math.PI / 180,
+        outerRadius = Math.max(0.001, range * Math.tan(toRadians(outerAngle))),
+        innerRadius = Math.max(0.001, range * Math.tan(toRadians(innerAngle)));
+      lightWireframeCircle(positions, outerRadius, [0, 0, range], "z");
+      for (let i = 0; i < 8; i++) {
+        const angle = i / 8 * Math.PI * 2;
+        ray([Math.cos(angle) * outerRadius, Math.sin(angle) * outerRadius, range]);
+      }
+      if (innerAngle > 0) {
+        lightWireframeCircle(positions, innerRadius, [0, 0, range], "z", 24);
+        for (let i = 0; i < 4; i++) {
+          const angle = i / 4 * Math.PI * 2;
+          ray([Math.cos(angle) * innerRadius, Math.sin(angle) * innerRadius, range]);
+        }
+      }
+    } else if (type === "area") {
+      const width = Math.max(0.001, light.width ?? 16) / 2,
+        height = Math.max(0.001, light.height ?? 16) / 2;
+      for (const z of [0, range]) {
+        positions.push(-width, -height, z, width, -height, z,
+          width, -height, z, width, height, z,
+          width, height, z, -width, height, z,
+          -width, height, z, -width, -height, z);
+      }
+      for (const [x, y] of [[-width, -height], [width, -height], [width, height], [-width, height]])
+        positions.push(x, y, 0, x, y, range);
+    } else {
+      // point / volumetric: influence sphere as three orthogonal circles
+      for (const plane of ["x", "y", "z"])
+        lightWireframeCircle(positions, range, [0, 0, 0], plane, 40);
+    }
+    return positions;
+  }
+  function disposeLightWireframeEntry(entry) {
+    entry.object?.parent?.remove?.(entry.object);
+    entry.geometry?.dispose?.();
+    entry.material?.dispose?.();
+  }
+  function clearLightWireframes() {
+    for (const entry of lightWireframes.values()) disposeLightWireframeEntry(entry);
+    lightWireframes.clear();
+  }
+  function updateLightWireframes() {
+    if (typeof THREE === "undefined" || typeof Canvas === "undefined" ||
+        !Canvas.scene || !Project) {
+      if (lightWireframes.size) clearLightWireframes();
+      return;
+    }
+    const alive = new Set();
+    for (const node of locatorList()) {
+      if (!isLatticeLightNode(node)) continue;
+      const mesh = node.mesh || Project.nodes_3d[node.uuid];
+      if (!mesh) continue;
+      alive.add(node.uuid);
+      const signature = lightWireframeSignature(node.lattice_light);
+      let entry = lightWireframes.get(node.uuid);
+      if (entry && (entry.signature !== signature || entry.object.parent !== mesh)) {
+        disposeLightWireframeEntry(entry);
+        entry = null;
+      }
+      if (!entry) {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute(
+          "position",
+          new THREE.Float32BufferAttribute(lightWireframePositions(node.lattice_light), 3),
+        );
+        const material = new THREE.LineBasicMaterial({
+          color: LIGHT_WIREFRAME_COLOR,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const object = new THREE.LineSegments(geometry, material);
+        object.name = "Lattice light wireframe: " + node.uuid;
+        object.no_export = true;
+        object.renderOrder = 999;
+        mesh.add(object);
+        entry = {signature, object, geometry, material, mesh};
+        lightWireframes.set(node.uuid, entry);
+      }
+      entry.object.visible = node.visibility !== false;
+    }
+    for (const [uuid, entry] of [...lightWireframes]) {
+      if (!alive.has(uuid)) {
+        disposeLightWireframeEntry(entry);
+        lightWireframes.delete(uuid);
+      }
     }
   }
   function ikSelectedGizmoJoints(currentState) {
@@ -3308,7 +6172,7 @@
               rule.selectorText,
             )
           )
-            rules.push(rule.cssText.replaceAll("#cubes_list", ".kasuga-ik-tree"));
+            rules.push(rule.cssText.replaceAll("#cubes_list", ".lattice-ik-tree"));
           if (rule.styleSheet) walk(rule.styleSheet);
           else if (rule.cssRules?.length) walk(rule);
         }
@@ -3345,7 +6209,7 @@
           return h(
             "li",
             {
-              class: "kasuga-ik-fields",
+              class: "lattice-ik-fields",
               style: { "--indentation": this.depth },
             },
             node.fields,
@@ -3354,11 +6218,11 @@
           header = tree.children.find((v) => v.tag === "div");
         // Retain the native renderer; change only the asset-specific icon/name/summary.
         if (node.chainId !== undefined) {
-          tree.data.class = [tree.data.class, "kasuga-ik-chain"];
+          tree.data.class = [tree.data.class, "lattice-ik-chain"];
           tree.data.attrs["data-chain"] = node.chainId;
           const childList = tree.children.find((v) => v.tag === "ul");
           if (childList)
-            childList.data = { ...childList.data, class: "kasuga-ik-children" };
+            childList.data = { ...childList.data, class: "lattice-ik-children" };
           const iconIndex = header.children.findIndex(
             (v) => v.componentOptions?.tag === "dynamic-icon",
           );
@@ -3554,7 +6418,7 @@
         },
         renameRole(role) {
           const previous = renamed.get(role) ?? role;
-          new Dialog("kasuga_ik_rename_role", {
+          new Dialog("lattice_ik_rename_role", {
             title: "重命名 role",
             form: {
               role: {
@@ -3568,7 +6432,7 @@
           }).show();
         },
         renameTargetId(target) {
-          new Dialog("kasuga_ik_rename_target", {
+          new Dialog("lattice_ik_rename_target", {
             title: "重命名目标 id",
             form: {
               id: {
@@ -3737,7 +6601,7 @@
             label,
           );
         const numeric = (label, value, fn, step = 1, disabled = false) => {
-          const id = "kasuga-ik-native-" + ++ikInputSerial;
+          const id = "lattice-ik-native-" + ++ikInputSerial;
           return h("numeric-input", {
             props: { value, min: -Infinity, max: Infinity, step },
             attrs: {
@@ -3749,11 +6613,11 @@
           });
         };
         const field = (label, value, fn, options, title, disabled = false, ariaLabel = label) => {
-          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const id = "lattice-ik-field-" + ++ikInputSerial;
           const labelNode = h(
             "label",
             {
-              class: "kasuga-label",
+              class: "lattice-label",
               attrs: { for: id, ...(title ? { title } : {}) },
             },
             label,
@@ -3791,7 +6655,7 @@
             });
           return h(
             "div",
-            { class: "kasuga-field" + (disabled ? " is-disabled" : "") },
+            { class: "lattice-field" + (disabled ? " is-disabled" : "") },
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
@@ -3810,9 +6674,9 @@
           );
         // Checkbox whose mutation runs through act() so capture failures surface as status.
         const actionField = (label, value, fn, title, ariaLabel = label) => {
-          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const id = "lattice-ik-field-" + ++ikInputSerial;
           const labelNode = h("label", {
-            class: "kasuga-label",
+            class: "lattice-label",
             attrs: { for: id, ...(title ? { title } : {}) },
           }, label);
           const input = h("input", {
@@ -3823,13 +6687,13 @@
                 this.act(() => this.changed(() => fn(!!(event || { target: input }).target.checked))),
             },
           });
-          return h("div", { class: "kasuga-field" }, [input, labelNode]);
+          return h("div", { class: "lattice-field" }, [input, labelNode]);
         };
         const treeNode = (key, label, symbol, children, set) => ({
-          uuid: "kasuga-ik-" + key,
+          uuid: "lattice-ik-" + key,
           name: label,
           icon: symbol,
-          type: "kasuga_ik",
+          type: "lattice_ik",
           children,
           buttons: [],
           color: -1,
@@ -3856,7 +6720,7 @@
             key,
             label,
             symbol,
-            [{ uuid: "kasuga-fields-" + key, fields }],
+            [{ uuid: "lattice-fields-" + key, fields }],
             state.rows,
           );
         // Native Menu entries: icon, name and the host tooltip from description.
@@ -3963,7 +6827,7 @@
                 t.id = value;
               }),
               ...[IK_MASK.slice(0, 3), IK_MASK.slice(3)].map((keys) =>
-                h("div", { class: "kasuga-row kasuga-mask-toggles" }, keys.map((k) =>
+                h("div", { class: "lattice-row lattice-mask-toggles" }, keys.map((k) =>
                   field("mask." + k, t.mask[k], (value) => {
                     t.mask[k] = value;
                   }),
@@ -3992,7 +6856,7 @@
                 },
                 "°（XYZ）",
               ),
-              h("div", { class: "kasuga-row kasuga-constant-toggles" }, [
+              h("div", { class: "lattice-row lattice-constant-toggles" }, [
                 actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
                   "开启后 X 使用 constant_pose，不再跟随目标 Group。", "X 轴读常量"),
                 actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
@@ -4063,7 +6927,7 @@
           const chainIcon = h(
             "svg",
             {
-              class: "kasuga-chain-icon",
+              class: "lattice-chain-icon",
               attrs: { viewBox: "0 0 24 24", "aria-hidden": "true" },
             },
             [
@@ -4127,11 +6991,11 @@
               const unsupportedTitle = "FREE 平移未支持（translation）";
               jointFields.push(
                 h("div", {
-                  class: "kasuga-field",
+                  class: "lattice-field",
                   attrs: { "data-unsupported": "translation" },
                 }, [
-                  h("label", { class: "kasuga-label", attrs: { title: unsupportedTitle } }, "translation"),
-                  h("span", { class: "kasuga-dof-flag", attrs: { title: unsupportedTitle } }, "未支持"),
+                  h("label", { class: "lattice-label", attrs: { title: unsupportedTitle } }, "translation"),
+                  h("span", { class: "lattice-dof-flag", attrs: { title: unsupportedTitle } }, "未支持"),
                 ]),
               );
             }
@@ -4149,7 +7013,7 @@
               const fixedTitle = "FIXED 全 LOCKED，不参与求解";
               jointFields.push(
                 h("div", {
-                  class: "kasuga-field",
+                  class: "lattice-field",
                   attrs: { "data-warning": "ik-fixed" },
                 }, [
                   h("i", {
@@ -4531,7 +7395,7 @@
         const list = h(
           "ul",
           {
-            class: "kasuga-ik-tree",
+            class: "lattice-ik-tree",
             attrs: { "aria-label": "IK 链" },
             style: {
               "--indentation-offset": "16px",
@@ -4541,8 +7405,8 @@
           rows,
         );
         if (!draft)
-          return h("section", { class: "kasuga-lib-ik" }, [
-            h("div", { class: "kasuga-ik-toolbar" }),
+          return h("section", { class: "lattice-lib-ik" }, [
+            h("div", { class: "lattice-ik-toolbar" }),
             list,
           ]);
         const form = h(
@@ -4568,7 +7432,7 @@
               "p",
               {
                 ref: "status",
-                class: "kasuga-status",
+                class: "lattice-status",
                 attrs: { tabindex: -1, role: "status" },
               },
               this.status,
@@ -4581,12 +7445,14 @@
             buttonNode("放弃修改", () => refreshConfig(true), "reset-lib-ik"),
           ],
         );
-        return h("section", { class: "kasuga-lib-ik" }, [
-          h("div", { class: "kasuga-ik-toolbar" }),
+        return h("section", { class: "lattice-lib-ik" }, [
+          h("div", { class: "lattice-ik-toolbar" }),
           form,
-          h("div", { class: "kasuga-row" }, [
-            buttonNode("自动同步设置", configureSync),
-            buttonNode("立即同步", () => syncToGame(Project)),
+          h("div", { class: "lattice-row" }, [
+            buttonNode("立即同步", () => {
+              const result = manualSyncProject(Project);
+              if (!result.ok) throw Error(result.error || "同步失败");
+            }),
           ]),
         ]);
       },
@@ -4641,7 +7507,7 @@
   }
   function createLibIkPreviewRow() {
     const input = element("input", {
-      id: "kasuga-lib-ik-preview",
+      id: "lattice-lib-ik-preview",
       type: "checkbox",
       className: "focusable_input toggle_switch",
     });
@@ -4653,34 +7519,198 @@
       } finally { syncLibIkPreviewRow(); }
     });
     libIkPreviewInput = input;
-    const row = element("div", { className: "kasuga-lib-ik-preview" });
+    const row = element("div", { className: "lattice-lib-ik-preview" });
     row.append(
-      element("label", { htmlFor: "kasuga-lib-ik-preview" }, "IK 预览"),
+      element("label", { htmlFor: "lattice-lib-ik-preview" }, "IK 预览"),
       input,
     );
     return row;
   }
+  function configContextKey() {
+    if (!Project) return "";
+    return (
+      Project.uuid +
+      ":" +
+      configMode +
+      ":" +
+      selectedBones()
+        .map((b) => b.uuid)
+        .join()
+    );
+  }
+  function defaultPanelTab() {
+    // Plain edit mode is the default workspace; show the sync settings content
+    // there by default instead of an empty IK configuration list.
+    return typeof Modes !== "undefined" && Modes.edit ? "sync" : configMode;
+  }
+  function panelShellReady() {
+    return !!(
+      panelTabShell &&
+      configPanel &&
+      panelTabShell.root === configPanel.node &&
+      configPanel.node.contains(panelTabShell.tabs)
+    );
+  }
+  function clearStashedTabBodies() {
+    if (!stashedTabBodies.size) return;
+    stashedTabBodies.clear();
+    destroyLibIkUI();
+    disposeCoordinateToolbars();
+  }
+  function updatePanelTabButtons() {
+    if (!panelTabShell || !panelTabShell.tabs) return;
+    for (const node of panelTabShell.tabs.children || []) {
+      if (!node || !node.dataset || !node.dataset.tab) continue;
+      const active = node.dataset.tab === panelTab;
+      node.className = "lattice-tab" + (active ? " is-active" : "");
+      node.setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+  function buildPanelTabs() {
+    const tabs = element("div", { className: "lattice-row lattice-tabs" });
+    tabs.setAttribute("role", "tablist");
+    for (const [label, tab, action] of [
+      ["IK 配置", "ik", "ik-mode"],
+      ["物理配置", "physics", "physics-mode"],
+      ["同步设置", "sync", "sync-mode"],
+    ]) {
+      const tabButton = button(label, () => selectPanelTab(tab), tabs, action);
+      tabButton.className = "lattice-tab" + (panelTab === tab ? " is-active" : "");
+      tabButton.dataset.tab = tab;
+      tabButton.setAttribute("aria-selected", panelTab === tab ? "true" : "false");
+      tabButton.setAttribute("role", "tab");
+    }
+    return tabs;
+  }
+  function mountSyncTabContent() {
+    if (!panelTabShell) return;
+    destroyLiveSyncPanel();
+    panelTabShell.bodyHost.replaceChildren();
+    const bodyNode = element("div", { className: "lattice-tab-panel" });
+    bodyNode.dataset.tab = "sync";
+    panelTabShell.bodyHost.append(bodyNode);
+    panelTabShell.bodyNode = bodyNode;
+    appendLiveSyncPanel(bodyNode);
+  }
+  function switchToSyncTab() {
+    if (!configPanel || !Project || panelTab === "sync") return;
+    if (!panelShellReady() || !panelTabShell.bodyHost || !panelTabShell.bodyNode) {
+      panelTab = "sync";
+      refreshConfig(true);
+      return;
+    }
+    if (panelTab === "ik" || panelTab === "physics") {
+      const previousBody = panelTabShell.bodyNode;
+      stashedTabBodies.set(panelTab, {
+        node: previousBody,
+        contextKey: configContextKey(),
+      });
+      panelTabShell.bodyHost.replaceChildren();
+      if (previousBody && typeof previousBody.remove === "function")
+        previousBody.remove();
+    } else panelTabShell.bodyHost.replaceChildren();
+    panelTab = "sync";
+    mountSyncTabContent();
+    updatePanelTabButtons();
+    updateIkArrows();
+  }
+  function switchToConfigTab(tab) {
+    if (!configPanel || !Project || panelTab === tab) return;
+    if (panelTab === "sync") {
+      destroyLiveSyncPanel();
+      if (panelTabShell && panelTabShell.bodyHost) {
+        panelTabShell.bodyHost.replaceChildren();
+        panelTabShell.bodyNode = null;
+      }
+    }
+    if (configMode === tab) {
+      const stashed = stashedTabBodies.get(tab);
+      if (stashed && stashed.contextKey === configContextKey() && panelTabShell) {
+        stashedTabBodies.delete(tab);
+        panelTab = tab;
+        panelTabShell.bodyHost.replaceChildren();
+        panelTabShell.bodyHost.append(stashed.node);
+        panelTabShell.bodyNode = stashed.node;
+        updatePanelTabButtons();
+        if (tab === "ik") syncLibIkPreviewRow();
+        updateIkArrows();
+        return;
+      }
+      if (stashed) stashedTabBodies.delete(tab);
+      panelTab = tab;
+      refreshConfig(true);
+      return;
+    }
+    panelTab = tab;
+    enterConfigMode(tab);
+  }
+  function selectPanelTab(tab) {
+    if (tab === "sync") switchToSyncTab();
+    else switchToConfigTab(tab);
+  }
   function refreshConfig(force = false) {
     ikTargetMarkersSuppressed = false;
-    if (!configPanel || !Project) { clearIkArrows(); return; }
+    if (!configPanel || !Project) {
+      if (!Project && stashedTabBodies.size) clearStashedTabBodies();
+      clearIkArrows();
+      return;
+    }
     const bones = selectedBones(),
       key =
         Project.uuid + ":" + configMode + ":" + bones.map((b) => b.uuid).join();
-    if (!force && key === selectionKey) { updateIkArrows(); return; }
+    if (panelTab === "sync" && panelShellReady()) {
+      if (selectionKey !== key) {
+        clearStashedTabBodies();
+        panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
+        selectionKey = key;
+      }
+      if (
+        !panelTabShell.bodyHost ||
+        !panelTabShell.bodyNode ||
+        panelTabShell.bodyNode.dataset.tab !== "sync" ||
+        !livePanelIsConnected()
+      ) {
+        mountSyncTabContent();
+        updatePanelTabButtons();
+      } else paintLivePanel();
+      updatePanelTabButtons();
+      updateIkArrows();
+      return;
+    }
+    if (!force && key === selectionKey && panelTab !== "sync") {
+      updateIkArrows();
+      return;
+    }
     selectionKey = key;
+    if (!panelTab) panelTab = defaultPanelTab();
     panelState = { bones: bones.map((b) => b.uuid), values: {}, fields: {} };
-    const root = configPanel.node;
+    const panelNode = configPanel.node;
     disposeCoordinateToolbars();
     destroyLibIkUI();
-    root.replaceChildren();
-    const previewRow = createLibIkPreviewRow();
-    root.append(previewRow);
-    syncLibIkPreviewRow();
-    const tabs = element("div", { className: "kasuga-row" });
-    button("IK 配置", () => enterConfigMode("ik"), tabs, "ik-mode");
-    button("物理配置", () => enterConfigMode("physics"), tabs, "physics-mode");
-    root.append(tabs);
-    if (configMode === "ik") {
+    destroyLiveSyncPanel();
+    stashedTabBodies.clear();
+    panelNode.replaceChildren();
+    const tabs = buildPanelTabs();
+    panelNode.append(tabs);
+    const bodyHost = element("div", { className: "lattice-tab-body" });
+    bodyHost.setAttribute("role", "tabpanel");
+    const bodyNode = element("div", { className: "lattice-tab-panel" });
+    bodyNode.dataset.tab = panelTab;
+    bodyHost.append(bodyNode);
+    panelNode.append(bodyHost);
+    panelTabShell = { root: panelNode, tabs, bodyHost, bodyNode };
+    const root = bodyNode;
+    if (panelTab === "sync") {
+      mountSyncTabContent();
+      updatePanelTabButtons();
+      rebuildEditor();
+      updateIkArrows();
+      return;
+    }
+    if (panelTab === "ik") {
+      const previewRow = createLibIkPreviewRow();
+      root.append(previewRow);
+      syncLibIkPreviewRow();
       renderLibIk(root);
       rebuildEditor();
       updateIkArrows();
@@ -4688,19 +7718,19 @@
     }
     const status = element(
       "p",
-      { className: "kasuga-status" },
+      { className: "lattice-status" },
       `已选择 ${bones.length} 根骨骼：${bones.map((b) => b.name).join("、") || "点击水滴骨骼或大纲中的组"}`,
     );
     root.append(status);
     const hint = element(
       "p",
-      { className: "kasuga-hint" },
+      { className: "lattice-hint" },
       bones.length > 1
         ? "修改参数会自动勾选，未修改的值保持各自设置。Ctrl / ⌘ 或 Shift 多选；Esc 取消拾取 / 拖动。"
         : "修改参数后点“应用修改”或“应用并预览”；Esc 取消拾取 / 拖动。",
     );
     root.append(hint);
-    const quick = element("div", { className: "kasuga-row kasuga-quick" });
+    const quick = element("div", { className: "lattice-row lattice-quick" });
     button(
       "一键启用物理",
       () => commitConfig({
@@ -4711,7 +7741,7 @@
       "enable-physics",
     ).disabled = !bones.length || bones.every((b) => b.lattice_components?.physics);
     root.append(quick);
-    const focusLabel = element("label", { className: "kasuga-label" }),
+    const focusLabel = element("label", { className: "lattice-label" }),
       focus = element("input", { type: "checkbox", checked: focusBones });
     focus.dataset.action = "focus-bones";
     focus.onchange = () => {
@@ -4720,7 +7750,7 @@
     };
     focusLabel.append(focus, document.createTextNode(" 只显示所选与关联骨骼"));
     root.append(focusLabel);
-    const tools = element("div", { className: "kasuga-row" });
+    const tools = element("div", { className: "lattice-row" });
     for (const [id, label] of [
       ["translate", "移动"],
       ["rotate", "旋转"],
@@ -4768,9 +7798,9 @@
       const values = bones.map((bone) => currentField(bone, key, fallback)),
         value = values[0] ?? fallback,
         mixed = values.some((v) => JSON.stringify(v) !== JSON.stringify(value)),
-        row = element("div", { className: "kasuga-field" });
+        row = element("div", { className: "lattice-field" });
       row.dataset.field = key;
-      const heading = element("label", { className: "kasuga-label" }),
+      const heading = element("label", { className: "lattice-label" }),
         enabled = element("input", {
           type: "checkbox",
           title: "把此字段应用到所选骨骼",
@@ -4829,7 +7859,7 @@
     }
     root.append(advanced);
     mountPendingCoordinateToolbars(root);
-    const apply = element("div", { className: "kasuga-row kasuga-apply" });
+    const apply = element("div", { className: "lattice-row lattice-apply" });
     button(
       `应用到 ${bones.length} 根骨骼`,
       () => commitConfig(),
@@ -4839,22 +7869,6 @@
     button("放弃修改", () => refreshConfig(true), apply, "reset");
     root.append(apply);
     updatePending();
-    const syncSection = element("details");
-    syncSection.append(element("summary", {}, "保存后同步到游戏"));
-    const sync = element("div", { className: "kasuga-row" });
-    button("自动同步设置", configureSync, sync, "sync-config");
-    button("立即同步", () => syncToGame(Project), sync, "sync-now");
-    syncSection.append(sync);
-    syncSection.append(
-      element(
-        "p",
-        { className: "kasuga-hint" },
-        syncConfigs.get(Project)?.enabled
-          ? "保存后自动同步已开启"
-          : "同步未开启 · 游戏侧 /lattice_models live start",
-      ),
-    );
-    root.append(syncSection);
     rebuildEditor();
     updateIkArrows();
   }
@@ -4899,7 +7913,7 @@
     if (!panelState.bones.length) throw Error("先选中要配置的骨骼");
     picking = { field, bones: panelState.bones.slice(), project: Project };
     rebuildEditor();
-    configPanel.node.querySelector(".kasuga-status").textContent =
+    configPanel.node.querySelector(".lattice-status").textContent =
       "请点击选定的骨骼水滴、体块或骨骼树；Esc 取消";
   }
   function acceptBonePick(bone) {
@@ -4919,7 +7933,7 @@
     row.querySelector("select").dispatchEvent(new Event("change"));
     selectBoneSet(bones);
     selectionKey = Project.uuid + ":" + configMode + ":" + bones.join();
-    configPanel.node.querySelector(".kasuga-status").textContent =
+    configPanel.node.querySelector(".lattice-status").textContent =
       `已拾取 ${bone.name}；点击“应用”写入 ${bones.length} 根骨骼`;
     rebuildEditor();
     return true;
@@ -4938,10 +7952,19 @@
     updateSelection();
   }
   function enterConfigMode(mode) {
+    if (panelTab === "sync" && configMode === mode && stashedTabBodies.has(mode)) {
+      if (configPanel) {
+        configPanel.folded = false;
+        configPanel.update?.();
+      }
+      switchToConfigTab(mode);
+      return;
+    }
     configMode = mode;
+    panelTab = mode;
     if (mode === "ik") focusBones = false;
     handleMode = "translate";
-    Modes.options[`kasuga_${mode}_mode`].select();
+    Modes.options[`lattice_${mode}_mode`].select();
     configPanel.folded = false;
     configPanel.update();
     refreshConfig(true);
@@ -5389,141 +8412,1245 @@
     if (d.wasPreview && commit && !preview) startPreview();
     if (failure) throw failure;
   }
-  function configureSync() {
-    if (!isApp) throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
-    const project = Project,
-      previous = syncConfigs.get(project) || {},
-      directory = Blockbench.pickDirectory({
-        title: "选择游戏 resourcepacks/lattice_live 目录",
-        startpath: previous.directory,
+  function isDesktopHost() {
+    try {
+      return typeof isApp !== "undefined" && !!isApp;
+    } catch {
+      return false;
+    }
+  }
+  function readStoredLivePort() {
+    try {
+      const raw = localStorage.getItem(LIVE_PORT_STORAGE_KEY);
+      const checked = validateLivePort(raw == null ? LIVE_DEFAULT_PORT : raw);
+      if (checked.ok) return checked.port;
+    } catch {}
+    return LIVE_DEFAULT_PORT;
+  }
+  function getOpenProjects() {
+    try {
+      if (typeof ModelProject !== "undefined" && Array.isArray(ModelProject.all))
+        return ModelProject.all.filter(Boolean);
+    } catch {}
+    if (typeof Project !== "undefined" && Project) return [Project];
+    return [];
+  }
+  function ensureLiveSession() {
+    if (!liveSession) {
+      liveSession = createLiveSyncSession({
+        // The service may start later (for example after a denied permission
+        // dialog is retried); read the live reference instead of capturing null.
+        getServer: () => liveServer,
+        getProjects: getOpenProjects,
+        getGameIdOverride: (project) => liveGameIdOverrides.get(project) || "",
+        isDesktop: isDesktopHost,
+        getFs: () => safeNodeRequire("fs"),
+        getPath: () => safeNodeRequire("path"),
       });
-    if (!directory) return;
-    new Dialog({
-      id: "kasuga_live_sync",
-      title: "保存后同步到游戏",
-      form: {
-        enabled: {
-          type: "checkbox",
-          label: "保存后自动同步",
-          value: previous.enabled !== false,
-        },
-        resource: {
-          type: "text",
-          label: "游戏模型资源 ID",
-          value: previous.resource || "lattice_live:models/preview.bbmodel",
-        },
-        format: {
-          type: "select",
-          label: "同步格式",
-          value: previous.format || "project",
-          options: {
-            project: "bbmodel（推荐，纹理内嵌）",
-            java_block: "Java 方块 / 物品 JSON",
-            bedrock: "基岩版 .geo.json",
+      liveSession.subscribe(() => requestLivePanelPaint());
+    }
+    return liveSession;
+  }
+  function startLiveSyncService(startPort) {
+    if (!isDesktopHost())
+      return Promise.resolve({ ok: false, message: "自动同步需要 Blockbench 桌面版的本地文件权限" });
+    let started = null;
+    if (!liveServer) {
+      const port = startPort ?? liveTempPort ?? readStoredLivePort();
+      try {
+        liveServer = createLiveSyncServer({
+          port,
+          getPreferredGameDir: () => {
+            try {
+              return localStorage.getItem("lattice_live:lastActiveGameDir");
+            } catch {
+              return null;
+            }
           },
+        });
+        liveServer.subscribe((snapshot) => {
+          const activeConn = snapshot.connections.find((conn) => conn.active);
+          if (activeConn) {
+            try {
+              localStorage.setItem(
+                "lattice_live:lastActiveGameDir",
+                activeConn.gameDir,
+              );
+            } catch {}
+          }
+          requestLivePanelPaint();
+        });
+        started = liveServer
+          .start()
+          .then((result) => {
+            if (result && !result.ok && result.error)
+              console.warn("[Lattice live sync]", result.error.message);
+            try {
+              liveSession?.refresh?.();
+            } catch {}
+            paintLivePanel();
+            return result;
+          })
+          .catch((error) => {
+            console.error("[Lattice live sync]", error);
+            return { ok: false, error: { message: String((error && error.message) || error) } };
+          });
+      } catch (error) {
+        livePortMessage = String((error && error.message) || error);
+        started = Promise.resolve({
+          ok: false,
+          error: { message: livePortMessage },
+        });
+      }
+    }
+    ensureLiveSession();
+    return started;
+  }
+  function destroyLiveSyncPanel() {
+    if (liveClientDialog) {
+      try {
+        liveClientDialog.hide();
+      } catch {}
+      liveClientDialog = null;
+    }
+    if (liveSyncVue) {
+      try {
+        liveSyncVue.$destroy();
+      } catch {}
+      liveSyncVue = null;
+    }
+    if (livePanelParts?.details?.remove) {
+      try {
+        livePanelParts.details.remove();
+      } catch {}
+    }
+    livePanelParts = null;
+  }
+  function livePanelIsConnected() {
+    return !!(
+      livePanelParts &&
+      livePanelParts.details &&
+      livePanelParts.details.isConnected !== false
+    );
+  }
+  function stopLiveSyncService() {
+    destroyLiveSyncPanel();
+    if (livePanelTimer) {
+      clearInterval(livePanelTimer);
+      livePanelTimer = null;
+    }
+    if (liveServer) {
+      const server = liveServer;
+      liveServer = null;
+      try {
+        server.stop();
+      } catch {}
+    }
+    if (liveSession) {
+      try {
+        liveSession.dispose();
+      } catch {}
+      liveSession = null;
+    }
+    panelTabShell = null;
+    stashedTabBodies.clear();
+    panelTab = null;
+    liveTempPort = null;
+    livePortDraft = null;
+    livePortMessage = null;
+    liveBatchMessage = null;
+    liveGameIdOverrides.clear();
+    liveGameIdErrors.clear();
+    liveGameIdDrafts.clear();
+  }
+  function requestLivePanelPaint() {
+    if (livePanelScheduled) return;
+    if (typeof requestAnimationFrame === "function") {
+      livePanelScheduled = true;
+      requestAnimationFrame(() => {
+        livePanelScheduled = false;
+        paintLivePanel();
+      });
+    } else paintLivePanel();
+  }
+  function applyLivePort(value, temporary = false) {
+    const checked = validateLivePort(value);
+    if (!checked.ok) {
+      livePortMessage = checked.message;
+      paintLivePanel();
+      return Promise.resolve({ ok: false, message: checked.message });
+    }
+    if (!isDesktopHost()) {
+      livePortMessage = "自动同步需要 Blockbench 桌面版的本地文件权限";
+      paintLivePanel();
+      return Promise.resolve({ ok: false, message: livePortMessage });
+    }
+    livePortMessage = null;
+    let previousStoredPort = null;
+    try {
+      previousStoredPort = localStorage.getItem(LIVE_PORT_STORAGE_KEY);
+    } catch {}
+    const restoreStoredPort = () => {
+      if (temporary) return;
+      try {
+        if (previousStoredPort == null)
+          localStorage.removeItem(LIVE_PORT_STORAGE_KEY);
+        else localStorage.setItem(LIVE_PORT_STORAGE_KEY, previousStoredPort);
+      } catch {}
+    };
+    if (temporary) liveTempPort = checked.port;
+    else liveTempPort = null;
+    let task;
+    if (!liveServer) {
+      task = startLiveSyncService(checked.port);
+    } else {
+      const server = liveServer;
+      task = server.listening
+        ? server.restart(checked.port)
+        : server.start(checked.port);
+    }
+    return Promise.resolve(task)
+      .then((result) => {
+        if (!liveServer) {
+          restoreStoredPort();
+          livePortMessage = livePortMessage || "本机同步服务无法启动";
+          paintLivePanel();
+          return { ok: false, message: livePortMessage };
+        }
+        if (!result || !result.ok) {
+          restoreStoredPort();
+          livePortMessage =
+            (result && result.error && result.error.message) || "端口应用失败";
+          paintLivePanel();
+          return result || { ok: false, message: livePortMessage };
+        }
+        if (!temporary) {
+          try {
+            localStorage.setItem(LIVE_PORT_STORAGE_KEY, String(checked.port));
+          } catch {}
+        }
+        livePortMessage = null;
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        restoreStoredPort();
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
+  }
+  function copyLiveText(text) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text);
+        Blockbench.showQuickMessage("已复制命令");
+        return;
+      }
+    } catch {}
+    try {
+      const area = element("textarea", { value: text });
+      document.body.append(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+      Blockbench.showQuickMessage("已复制命令");
+    } catch {
+      throw Error("复制失败，请手动选择命令文本");
+    }
+  }
+  function relativeLiveTime(timestamp) {
+    const seconds = Math.max(
+      0,
+      Math.round((Date.now() - Number(timestamp || 0)) / 1000),
+    );
+    if (seconds < 2) return "刚刚";
+    if (seconds < 60) return `${seconds} 秒前`;
+    return `${Math.round(seconds / 60)} 分钟前`;
+  }
+  function promptTemporaryPort() {
+    if (!isDesktopHost())
+      throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
+    const previous = liveTempPort ?? readStoredLivePort();
+    const suggested = previous === LIVE_DEFAULT_PORT ? LIVE_DEFAULT_PORT + 1 : previous;
+    new Dialog({
+      id: "lattice_live_temp_port",
+      title: "本窗口临时端口",
+      form: {
+        port: {
+          type: "number",
+          label: "端口（1024–65535，仅当前 Blockbench 窗口有效，不改全局默认设置）",
+          value: suggested,
+          min: 1024,
+          max: 65535,
         },
       },
       onConfirm(result) {
-        guarded(() => {
-          if (Project !== project) throw Error("项目已切换，请重新配置");
-          const config = { ...result, directory };
-          syncToGame(project, config);
-          syncConfigs.set(project, config);
-          persistSync(project);
-          this.hide();
-          refreshConfig(true);
-        })();
+        const dialog = this;
+        Promise.resolve(applyLivePort(result.port, true)).then(() => {
+          livePortDraft = null;
+          try {
+            dialog.hide();
+          } catch {}
+          paintLivePanel();
+        });
       },
     }).show();
   }
-  function syncKey(project) {
-    return project?.save_path ? "lattice_live:" + project.save_path : null;
+  function restartLiveSyncService() {
+    const raw =
+      livePortDraft != null ? livePortDraft : String(readStoredLivePort());
+    return Promise.resolve(applyLivePort(raw, false))
+      .then((result) => {
+        if (result && result.ok) livePortDraft = null;
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
   }
-  function persistSync(project) {
-    const key = syncKey(project),
-      config = syncConfigs.get(project);
-    if (key && config) localStorage.setItem(key, JSON.stringify(config));
+  function restoreLivePort() {
+    livePortDraft = null;
+    return Promise.resolve(applyLivePort(readStoredLivePort(), false))
+      .then((result) => {
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
   }
-  function restoreSync() {
-    if (!Project || syncConfigs.has(Project) || !isApp) return;
-    const key = syncKey(Project);
-    if (!key) return;
+  function manualSyncProject(project) {
+    const session = ensureLiveSession();
+    liveBatchMessage = null;
+    const result = session.manualSync(project);
+    if (result.ok) {
+      try {
+        Blockbench.showQuickMessage(`已同步 ${result.resource}`);
+      } catch {}
+    }
+    requestLivePanelPaint();
+    return result;
+  }
+  function projectVueKey(item, index) {
+    const key = item && item.key;
+    if (typeof key === "string" || typeof key === "number") return key;
+    return "project-index-" + index;
+  }
+  function livePanelModel() {
+    const desktop = isDesktopHost();
+    const storedPort = readStoredLivePort();
+    const snapshot = liveServer
+      ? liveServer.getSnapshot()
+      : {
+          listening: false,
+          port: liveTempPort ?? storedPort,
+          error: null,
+          connections: [],
+          activeConnectionId: null,
+        };
+    const error = snapshot.error;
+    const displayPort = liveTempPort ?? storedPort;
+    const commandPort = snapshot.listening ? snapshot.port : displayPort;
+    const command =
+      error && error.command
+        ? error.command
+        : formatLiveStartCommand(commandPort, LIVE_DEFAULT_PORT);
+    const connections = Array.isArray(snapshot.connections)
+      ? snapshot.connections
+      : [];
+    const activeConnection = connections.find((conn) => conn.active) || null;
+    let errorText = "";
+    let hintText = "";
+    if (!desktop) {
+      hintText = "自动同步需要 Blockbench 桌面版的本地文件权限（网页版不可用）";
+    } else {
+      if (livePortMessage) errorText = livePortMessage;
+      else if (error && error.message) errorText = error.message;
+      if (liveTempPort != null)
+        hintText = `当前使用本窗口临时端口 ${liveTempPort}（不改全局默认 ${storedPort}）；窗口关闭后恢复全局端口`;
+      else if (error && error.suggestion) hintText = error.suggestion;
+    }
+    const session = desktop ? ensureLiveSession() : liveSession;
+    const view = session ? session.getView() : { projects: [] };
+    const allItems = view.projects || [];
+    const currentProject = typeof Project !== "undefined" ? Project : null;
+    let projectItem = currentProject
+      ? allItems.find((item) => item.project === currentProject) || null
+      : null;
+    if (!projectItem && currentProject) {
+      const mapping = resolveProjectResources([currentProject], {
+        gameIdFor: (project) => liveGameIdOverrides.get(project) || "",
+      })[0];
+      projectItem = {
+        key: "project",
+        project: currentProject,
+        mapping,
+        runtime: createSyncRuntime(),
+      };
+    }
+    return {
+      desktop,
+      storedPort,
+      snapshot,
+      error,
+      displayPort,
+      command,
+      activeConnection,
+      clientText: activeConnection
+        ? `已连接客户端（${activeConnection.connectionId}）`
+        : "未连接客户端",
+      clientTitle: activeConnection
+        ? `${activeConnection.label || "Minecraft 客户端"} · pid ${activeConnection.pid}\n${activeConnection.gameDir}\n${activeConnection.packDir}`
+        : "在游戏内执行连接命令后显示",
+      serviceText: snapshot.listening ? "同步服务已启动" : "同步服务未启动",
+      serviceTitle:
+        error && error.message
+          ? error.message
+          : snapshot.listening
+            ? `127.0.0.1:${snapshot.port}`
+            : "本机同步服务未启动",
+      serviceRunning: !!snapshot.listening,
+      errorText,
+      hintText,
+      showTempButton: desktop && !!(error && error.code === "EADDRINUSE"),
+      showRestoreButton: desktop && liveTempPort != null,
+      projects: projectItem ? [projectItem] : [],
+      batchMessage: liveBatchMessage || "",
+    };
+  }
+  function commitLiveGameId(project, value) {
+    const checked = normalizeLiveGameId(value);
+    if (!checked.ok) {
+      liveGameIdErrors.set(project, checked.error);
+      paintLivePanel();
+      return false;
+    }
+    liveGameIdErrors.delete(project);
+    if (checked.id) liveGameIdOverrides.set(project, checked.id);
+    else liveGameIdOverrides.delete(project);
+    liveGameIdDrafts.delete(project);
+    if (liveSession) {
+      try {
+        liveSession.refresh();
+      } catch {}
+    }
+    paintLivePanel();
+    return true;
+  }
+  function verifyLiveProjectCommand(project) {
+    const session = liveSession;
+    if (!session) return "";
     try {
-      const config = JSON.parse(localStorage.getItem(key) || "null");
-      if (config) syncConfigs.set(Project, config);
-    } catch (error) {
-      console.warn("[Lattice] Invalid local sync settings", error);
+      const item = session
+        .getView()
+        .projects.find((entry) => entry.project === project);
+      return (item && item.mapping && item.mapping.command) || "";
+    } catch {
+      return "";
     }
   }
-  function syncToGame(project, config = syncConfigs.get(project)) {
-    if (!config) throw Error("先设置自动同步目录和游戏模型资源 ID");
-    if (project !== Project) return;
-    validate(capture());
-    const format = config.format || "project";
-    if (
-      format === "project"
-        ? !config.resource.endsWith(".bbmodel")
-        : !config.resource.endsWith(".json")
-    )
-      throw Error("模型资源 ID 的扩展名与同步格式不一致");
-    if (format === "java_block" && Format.id !== "java_block")
-      throw Error("Java 同步需要 Java 方块 / 物品项目");
-    if (format === "bedrock" && !Format.id.startsWith("bedrock"))
-      throw Error("基岩同步需要基岩版项目");
-    const nodeFs = require("fs"),
-      nodePath = require("path"),
-      model = Codecs[format].compile({ raw: true });
-    const path = writeLivePack(nodeFs, nodePath, config, model);
-    Blockbench.showQuickMessage(`已同步 ${config.resource}`);
-    return path;
+  function openLiveClientDialog() {
+    if (!isDesktopHost())
+      throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
+    if (liveClientDialog) {
+      try {
+        liveClientDialog.hide();
+      } catch {}
+      liveClientDialog = null;
+    }
+    const snapshot = liveServer
+      ? liveServer.getSnapshot()
+      : {
+          connections: [],
+          port: liveTempPort ?? readStoredLivePort(),
+          error: null,
+        };
+    const displayPort = liveTempPort ?? readStoredLivePort();
+    const command =
+      snapshot.error && snapshot.error.command
+        ? snapshot.error.command
+        : formatLiveStartCommand(
+            snapshot.listening ? snapshot.port : displayPort,
+            LIVE_DEFAULT_PORT,
+          );
+    const connections = Array.isArray(snapshot.connections)
+      ? snapshot.connections
+      : [];
+    const wrap = element("div", { className: "lattice-live-client-dialog" });
+    if (!connections.length) {
+      wrap.append(
+        element(
+          "p",
+          { className: "lattice-hint" },
+          `暂无客户端连接。请在单人本地世界执行游戏命令 ${command}。`,
+        ),
+      );
+    } else {
+      for (const conn of connections) {
+        const row = element("div", {
+          className:
+            "lattice-live-connection" + (conn.active ? " is-active" : ""),
+        });
+        row.dataset.connectionId = conn.connectionId;
+        row.dataset.action = "connection-row";
+        const title = element("div", { className: "lattice-live-connection-title" });
+        title.append(
+          element("strong", {}, conn.label || "(未命名客户端)"),
+          document.createTextNode(conn.active ? " · 当前活动" : " · 非活动"),
+        );
+        row.append(title);
+        row.append(
+          element(
+            "div",
+            { className: "lattice-hint" },
+            `客户端 id：${conn.connectionId}`,
+          ),
+        );
+        row.append(
+          element("div", { className: "lattice-hint" }, `gameDir：${conn.gameDir}`),
+        );
+        row.append(
+          element("div", { className: "lattice-hint" }, `packDir：${conn.packDir}`),
+        );
+        row.append(
+          element(
+            "div",
+            { className: "lattice-hint" },
+            `pid ${conn.pid} · 协议 ${conn.protocol} · 最近活动 ${relativeLiveTime(conn.lastSeen)} · ${conn.status}`,
+          ),
+        );
+        const report = conn.report || {};
+        row.append(
+          element(
+            "div",
+            { className: "lattice-hint" },
+            `游戏状态：${report.mounted ? "已挂载" : "未挂载"} · 已重载 ${report.completedReloads || 0} 次${report.lastError ? " · 错误：" + report.lastError : ""}`,
+          ),
+        );
+        if (conn.latticeVersion)
+          row.append(
+            element(
+              "div",
+              { className: "lattice-hint" },
+              `Lattice ${conn.latticeVersion}`,
+            ),
+          );
+        if (!conn.active) {
+          const controls = element("div", { className: "lattice-row" });
+          const activeButton = element("button", { type: "button" }, "设为活动");
+          activeButton.dataset.action = "set-active-connection";
+          activeButton.onclick = () =>
+            panelGuard(() => {
+              const result = liveServer
+                ? liveServer.setActive(conn.connectionId)
+                : { ok: false, message: "本机同步服务未启动" };
+              if (!result.ok)
+                liveBatchMessage = result.message || "无法切换活动客户端";
+              else liveBatchMessage = null;
+              paintLivePanel();
+              if (result.ok && dialog) {
+                try {
+                  dialog.hide();
+                } catch {}
+                liveClientDialog = null;
+              }
+            });
+          controls.append(activeButton);
+          row.append(controls);
+        }
+        wrap.append(row);
+      }
+    }
+    const dialog = new Dialog({
+      id: "lattice_live_clients",
+      title: "选择客户端",
+      width: 560,
+      singleButton: true,
+      lines: [wrap],
+      onClose() {
+        if (liveClientDialog === dialog) liveClientDialog = null;
+      },
+    });
+    liveClientDialog = dialog;
+    dialog.show();
+    return dialog;
+  }
+  function appendLiveSyncPanel(root) {
+    if (!configPanel || !root) return;
+    destroyLiveSyncPanel();
+    const container = element("div", { className: "lattice-live-sync-host" });
+    root.append(container);
+    liveSyncVue = new Vue({
+      data: () => ({ revision: 0 }),
+      render(h) {
+        void this.revision;
+        const model = livePanelModel();
+        const statusText = (text, dotClass, title, attrs = {}, textClass = "") => {
+          const lineAttrs = title ? { title } : {};
+          return h(
+            "div",
+            { class: "lattice-live-statusline", attrs: lineAttrs },
+            [
+              h("span", {
+                class: "lattice-live-dot" + (dotClass ? " " + dotClass : ""),
+                attrs: { "aria-hidden": "true" },
+              }),
+              h(
+                "span",
+                {
+                  class:
+                    "lattice-live-status-text" + (textClass ? " " + textClass : ""),
+                  attrs,
+                },
+                text,
+              ),
+            ],
+          );
+        };
+        const serviceMessages = [];
+        if (model.errorText)
+          serviceMessages.push(
+            h(
+              "p",
+              {
+                class: "lattice-error lattice-live-message",
+                attrs: { "data-action": "live-service-message", role: "status" },
+              },
+              model.errorText,
+            ),
+          );
+        if (model.hintText)
+          serviceMessages.push(
+            h(
+              "p",
+              {
+                class: "lattice-hint lattice-live-message",
+                attrs: { "data-action": "live-service-hint" },
+              },
+              model.hintText,
+            ),
+          );
+        const tempActions =
+          model.showTempButton || model.showRestoreButton
+            ? h("div", { class: "lattice-row lattice-live-temp-actions" }, [
+                ...(model.showTempButton
+                  ? [
+                      h(
+                        "button",
+                        {
+                          class: "lattice-live-button",
+                          attrs: {
+                            type: "button",
+                            "data-action": "temp-live-port",
+                          },
+                          on: {
+                            click: () => panelGuard(() => promptTemporaryPort()),
+                          },
+                        },
+                        "本窗口临时端口…",
+                      ),
+                    ]
+                  : []),
+                ...(model.showRestoreButton
+                  ? [
+                      h(
+                        "button",
+                        {
+                          class: "lattice-live-button",
+                          attrs: {
+                            type: "button",
+                            "data-action": "restore-live-port",
+                          },
+                          on: {
+                            click: () =>
+                              panelGuard(() => {
+                                restoreLivePort();
+                              }),
+                          },
+                        },
+                        "恢复全局端口",
+                      ),
+                    ]
+                  : []),
+              ])
+            : null;
+        const serviceBlock = h("div", { class: "lattice-live-service" }, [
+          statusText(
+            model.clientText,
+            model.activeConnection ? "is-on" : "",
+            model.clientTitle,
+            { "data-action": "live-client-status" },
+          ),
+          statusText(
+            model.serviceText,
+            model.error ? "is-error" : model.serviceRunning ? "is-on" : "",
+            model.serviceTitle,
+            { "data-action": "live-service-status" },
+          ),
+          h(
+            "div",
+            {
+              class:
+                "lattice-field lattice-live-port-field" +
+                (model.desktop ? "" : " is-disabled"),
+            },
+            [
+              h(
+                "label",
+                { class: "lattice-label", attrs: { for: "lattice-live-port" } },
+                "端口号",
+              ),
+              model.desktop
+                ? h("numeric-input", {
+                    props: {
+                      value:
+                        livePortDraft != null && livePortDraft !== ""
+                          ? Number(livePortDraft)
+                          : Number(model.displayPort),
+                      min: -Infinity,
+                      max: Infinity,
+                      step: 1,
+                    },
+                    attrs: {
+                      "data-action": "live-port-input",
+                      "data-input-id": "lattice-live-port",
+                      "data-input-label": "端口号",
+                    },
+                    on: {
+                      input: (value) => {
+                        livePortDraft = value == null ? "" : String(value);
+                      },
+                    },
+                    nativeOn: {
+                      keydown: (event) => {
+                        if (
+                          event &&
+                          (event.key === "Enter" || event.keyCode === 13)
+                        ) {
+                          event.preventDefault?.();
+                          panelGuard(() => {
+                            restartLiveSyncService();
+                          });
+                        }
+                      },
+                    },
+                  })
+                : h("input", {
+                    class:
+                      "dark_bordered focusable_input lattice-live-port-input",
+                    attrs: {
+                      id: "lattice-live-port",
+                      type: "number",
+                      min: "1024",
+                      max: "65535",
+                      step: "1",
+                      "data-action": "live-port-input",
+                      "aria-label": "本机同步端口",
+                      placeholder: String(LIVE_DEFAULT_PORT),
+                      disabled: true,
+                    },
+                    domProps: {
+                      value:
+                        livePortDraft != null
+                          ? livePortDraft
+                          : String(model.displayPort),
+                      disabled: true,
+                    },
+                  }),
+            ],
+          ),
+          h("div", { class: "lattice-row lattice-live-service-actions" }, [
+            h(
+              "button",
+              {
+                class: "lattice-live-button",
+                attrs: { type: "button", "data-action": "restart-live-service" },
+                domProps: { disabled: !model.desktop },
+                on: {
+                  click: () =>
+                    panelGuard(() => {
+                      restartLiveSyncService();
+                    }),
+                },
+              },
+              "重启同步服务",
+            ),
+            h(
+              "button",
+              {
+                class: "lattice-live-button",
+                attrs: { type: "button", "data-action": "choose-client" },
+                domProps: { disabled: !model.desktop },
+                on: {
+                  click: () =>
+                    panelGuard(() => {
+                      openLiveClientDialog();
+                    }),
+                },
+              },
+              "选择客户端",
+            ),
+          ]),
+          ...(tempActions ? [tempActions] : []),
+          ...serviceMessages,
+        ]);
+        const projectNodes = [];
+        if (model.desktop) {
+          if (!model.projects.length)
+            projectNodes.push(
+              h("p", { class: "lattice-hint" }, "当前窗口没有打开的工程。"),
+            );
+          model.projects.forEach((item, index) => {
+            const project = item.project,
+              mapping = item.mapping || {},
+              runtime = item.runtime || {};
+            const key = projectVueKey(item, index);
+            const override = liveGameIdOverrides.get(project) || "";
+            const hasDraft = liveGameIdDrafts.has(project);
+            const gameIdValue = hasDraft
+              ? liveGameIdDrafts.get(project)
+              : override;
+            const gameIdError = liveGameIdErrors.get(project) || "";
+            const displayName =
+              (project &&
+                (typeof project.getDisplayName === "function"
+                  ? project.getDisplayName(false)
+                  : project.name)) ||
+              (project && project.name) ||
+              "未命名工程";
+            const savePath = (project && project.save_path) || "";
+            const command =
+              mapping.ok || mapping.command ? mapping.command || "" : "";
+            const status = runtime.status || LIVE_STATUS.IDLE;
+            const busy = !!runtime.busy;
+            const statusDot = runtime.error
+              ? " is-error"
+              : status === LIVE_STATUS.SYNCED ||
+                  status === LIVE_STATUS.AUTO_SYNCED
+                ? " is-on"
+                : status === LIVE_STATUS.SYNCING ||
+                    status === LIVE_STATUS.AUTO_ARMED
+                  ? " is-busy"
+                  : "";
+            const uid = String((project && project.uuid) || index).replace(
+              /[^a-zA-Z0-9_-]/g,
+              "_",
+            );
+            const gameIdNode = h("input", {
+              class: "dark_bordered focusable_input lattice-live-gameid-input",
+              attrs: {
+                id: "lattice-live-gameid-" + uid,
+                type: "text",
+                placeholder: "(默认为项目名称)",
+                spellcheck: "false",
+                autocomplete: "off",
+                "data-action": "game-id",
+                "aria-label": "游戏内 id",
+              },
+              domProps: {
+                value: gameIdValue,
+                disabled: !model.desktop || busy,
+              },
+              on: {
+                input: (event) => {
+                  liveGameIdDrafts.set(
+                    project,
+                    event && event.target ? String(event.target.value) : "",
+                  );
+                },
+                change: (event) => {
+                  const value =
+                    event && event.target
+                      ? String(event.target.value)
+                      : liveGameIdDrafts.get(project) || "";
+                  panelGuard(() => commitLiveGameId(project, value));
+                },
+                keydown: (event) => {
+                  if (
+                    event &&
+                    (event.key === "Enter" || event.keyCode === 13)
+                  ) {
+                    event.preventDefault?.();
+                    event.target?.blur?.();
+                    const value =
+                      event && event.target
+                        ? String(event.target.value)
+                        : liveGameIdDrafts.get(project) || "";
+                    panelGuard(() => commitLiveGameId(project, value));
+                  }
+                },
+              },
+            });
+            const projectChildren = [
+              h("div", { class: "lattice-live-project-title" }, displayName),
+              h(
+                "div",
+                {
+                  class:
+                    "lattice-live-statusline lattice-live-project-statusline",
+                },
+                [
+                  h("span", {
+                    class: "lattice-live-dot" + statusDot,
+                    attrs: { "aria-hidden": "true" },
+                  }),
+                  h(
+                    "span",
+                    {
+                      class:
+                        "lattice-live-status-text lattice-live-project-status",
+                      attrs: { "data-action": "project-status" },
+                    },
+                    status,
+                  ),
+                ],
+              ),
+              h(
+                "div",
+                {
+                  class:
+                    "lattice-field lattice-live-gameid-field" +
+                    (model.desktop && !busy ? "" : " is-disabled"),
+                },
+                [
+                  h(
+                    "label",
+                    {
+                      class: "lattice-label",
+                      attrs: { for: "lattice-live-gameid-" + uid },
+                    },
+                    "游戏内id",
+                  ),
+                  gameIdNode,
+                ],
+              ),
+              ...(gameIdError
+                ? [
+                    h(
+                      "p",
+                      {
+                        class: "lattice-error lattice-live-gameid-error",
+                        attrs: { "data-action": "game-id-error" },
+                      },
+                      gameIdError,
+                    ),
+                  ]
+                : []),
+              h(
+                "div",
+                { class: "lattice-field lattice-live-preview-field" },
+                [
+                  h(
+                    "label",
+                    {
+                      class: "lattice-label",
+                      attrs: { for: "lattice-live-command-" + uid },
+                    },
+                    "预览命令",
+                  ),
+                  h("div", { class: "lattice-live-command-wrap" }, [
+                    h("input", {
+                      class:
+                        "dark_bordered focusable_input lattice-live-command-input",
+                      attrs: {
+                        id: "lattice-live-command-" + uid,
+                        type: "text",
+                        "data-action": "preview-command",
+                        placeholder: "/lattice_preview place …",
+                        "aria-label": "预览命令",
+                      },
+                      domProps: { value: command, readOnly: true },
+                    }),
+                    h(
+                      "button",
+                      {
+                        class: "lattice-live-copy-button",
+                        attrs: {
+                          type: "button",
+                          title: "复制预览命令",
+                          "aria-label": "复制预览命令",
+                          "data-action": "copy-preview-command",
+                        },
+                        domProps: { disabled: !command },
+                        on: {
+                          click: () =>
+                            panelGuard(() =>
+                              copyLiveText(
+                                verifyLiveProjectCommand(project) || command,
+                              ),
+                            ),
+                        },
+                      },
+                      [
+                        h(
+                          "i",
+                          {
+                            class: "material-icons notranslate",
+                            attrs: { "aria-hidden": "true" },
+                          },
+                          "content_copy",
+                        ),
+                      ],
+                    ),
+                  ]),
+                ],
+              ),
+              h("div", { class: "lattice-row lattice-live-project-actions" }, [
+                h(
+                  "button",
+                  {
+                    class: "lattice-live-button",
+                    attrs: { type: "button", "data-action": "sync-project" },
+                    domProps: { disabled: busy || !model.desktop },
+                    on: {
+                      click: () =>
+                        panelGuard(() => {
+                          if (
+                            liveGameIdDrafts.has(project) &&
+                            !commitLiveGameId(
+                              project,
+                              liveGameIdDrafts.get(project) || "",
+                            )
+                          )
+                            return;
+                          manualSyncProject(project);
+                          paintLivePanel();
+                        }),
+                    },
+                  },
+                  busy ? "同步中…" : "立即同步",
+                ),
+                h("label", { class: "lattice-live-auto" }, [
+                  h("input", {
+                    attrs: {
+                      type: "checkbox",
+                      "data-action": "toggle-auto-sync",
+                      "aria-label": "自动同步（保存项目时触发）",
+                    },
+                    domProps: {
+                      checked: !!runtime.auto,
+                      disabled: !model.desktop,
+                    },
+                    on: {
+                      change: (event) =>
+                        panelGuard(() => {
+                          const box =
+                            event && event.target ? event.target : null;
+                          const checked = box ? !!box.checked : !runtime.auto;
+                          ensureLiveSession().setAuto(project, checked);
+                          liveBatchMessage = null;
+                          paintLivePanel();
+                        }),
+                    },
+                  }),
+                  "自动同步（保存项目时触发）",
+                ]),
+              ]),
+              ...(mapping.warning
+                ? [
+                    h(
+                      "p",
+                      { class: "lattice-hint lattice-live-project-hint" },
+                      mapping.warning,
+                    ),
+                  ]
+                : []),
+              ...(mapping.error
+                ? [
+                    h(
+                      "p",
+                      { class: "lattice-error lattice-live-project-error" },
+                      mapping.error,
+                    ),
+                  ]
+                : []),
+              ...(runtime.error && runtime.error !== mapping.error
+                ? [
+                    h(
+                      "p",
+                      { class: "lattice-error lattice-live-project-error" },
+                      runtime.error,
+                    ),
+                  ]
+                : []),
+            ];
+            projectNodes.push(
+              h(
+                "div",
+                {
+                  key,
+                  class: "lattice-live-project",
+                  attrs: {
+                    "data-project-uuid":
+                      (project && project.uuid != null && project.uuid) || "",
+                    "data-save-path": savePath,
+                  },
+                },
+                projectChildren,
+              ),
+            );
+          });
+        }
+        const batchNodes = [];
+        if (model.desktop) {
+          if (model.batchMessage)
+            batchNodes.push(
+              h(
+                "p",
+                {
+                  class: "lattice-hint lattice-live-batch-message",
+                  attrs: { "data-action": "live-batch-message" },
+                },
+                model.batchMessage,
+              ),
+            );
+        }
+        return h(
+          "section",
+          {
+            class: "lattice-live-sync",
+            attrs: { "data-section": "live-sync", "aria-label": "同步设置" },
+          },
+          [
+            serviceBlock,
+            h(
+              "div",
+              { class: "lattice-live-projects-heading" },
+              "项目同步设置",
+            ),
+            ...projectNodes,
+            ...batchNodes,
+          ],
+        );
+      },
+    });
+    liveSyncVue.$mount(container);
+    livePanelParts = { details: liveSyncVue.$el };
+    paintLivePanel();
+  }
+  function paintLivePanel() {
+    const vue = liveSyncVue;
+    if (!vue) return;
+    try {
+      vue.revision = (vue.revision || 0) + 1;
+    } catch {}
   }
   function installConfigUI() {
     const style = Blockbench.addCSS(`
-      #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
-      #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
-      #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
-      #panel_kasuga_components .kasuga-constant-toggles, #panel_kasuga_components .kasuga-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field, #panel_kasuga_components .kasuga-mask-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
-      #panel_kasuga_components .kasuga-constant-toggles input, #panel_kasuga_components .kasuga-mask-toggles input {width:auto;flex:none;margin:0}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label, #panel_kasuga_components .kasuga-mask-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
-      #panel_kasuga_components .kasuga-ik-coordinate-disabled {opacity:.4;pointer-events:none}
-      #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
-      #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}
-      #panel_kasuga_components .kasuga-lib-ik-preview input {margin:0;flex:none}
-      #panel_kasuga_components .kasuga-field {padding:6px 0;border-top:1px solid var(--color-border)}
-      #panel_kasuga_components .kasuga-field.is-disabled {opacity:.4;pointer-events:none}
-      #panel_kasuga_components .kasuga-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
-      #panel_kasuga_components .kasuga-label {display:block;margin-bottom:5px;font-size:12px}
-      #panel_kasuga_components .kasuga-label input {margin-right:6px}
-      #panel_kasuga_components .kasuga-status {color:var(--color-accent);padding:6px 0;white-space:normal}
-      #panel_kasuga_components .kasuga-hint {font-size:11px;opacity:.72;white-space:normal}
-      #panel_kasuga_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
-      #panel_kasuga_components summary {cursor:pointer;font-size:12px;padding:4px 0}
-      #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
-      #panel_kasuga_components select {max-width:100%;margin-right:5px}
-      #panel_kasuga_components .kasuga-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
-      #panel_kasuga_components .kasuga-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
-      #panel_kasuga_components .kasuga-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
-      #panel_kasuga_components .kasuga-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
-      #panel_kasuga_components .kasuga-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-      .kasuga-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
-      .kasuga-particle-palette .sp-palette-row {display:flex;clear:both}
-      .kasuga-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
+      /* Element panel height chain: the attached tab fills its host container,
+         with a flex basis of the transform tab's height (--main-panel-height).
+         The container therefore defaults to host height + tab bar, and any
+         native splitter resize (inline fixed height) grows/shrinks the scroll
+         viewport with it — no dead blank, and the outliner keeps the rest. */
+      #panel_element {overflow-y:auto;overflow-x:hidden}
+      #panel_element.attached {flex:1 1 var(--main-panel-height,260px);min-height:0}
+      #panel_element:not(.attached) {max-height:70vh}
+      /* Folding the growable outliner removes the only flex absorber in the
+         sidebar; let the transform/element group take the remaining height
+         (overriding any dragged fixed height until the outliner unfolds). */
+      .sidebar:has(> .panel_container[panel_id="outliner"].folded) > .panel_container[panel_id="transform"] {flex-grow:1;height:auto !important;min-height:0}
+      .sidebar:has(> .panel_container[panel_id="outliner"].folded) .panel_sidebar_resize_handle {display:none !important}
+      /* Attached to a host tablist (e.g. UV), the LATTICE panel must size from
+         its own content instead of the host's --main-panel-height, which UV
+         updates from its collapsed node height. */
+      #panel_lattice_model_components.attached, #panel_lattice_model_components.attached.grow {flex:1 1 auto;height:auto;min-height:0}
+      #panel_lattice_model_components {padding:8px;overflow:auto;min-width:230px}
+      #panel_lattice_model_components .lattice-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
+      #panel_lattice_model_components .lattice-row input {width:29%;min-width:0;flex:1}
+      #panel_lattice_model_components .lattice-tabs {gap:4px;flex-wrap:nowrap;margin:0 0 8px;padding-bottom:4px;border-bottom:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-tabs .lattice-tab {flex:1 1 0;min-width:0;padding:4px 5px;white-space:nowrap;font-size:12px}
+      #panel_lattice_model_components .lattice-tabs .lattice-tab.is-active {color:var(--color-accent);border-color:var(--color-accent);font-weight:600;background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_lattice_model_components .lattice-tab-body, #panel_lattice_model_components .lattice-tab-panel {min-width:0}
+      #panel_lattice_model_components .lattice-live-sync-host {min-width:0}
+      #panel_lattice_model_components .lattice-live-sync {margin-top:0;border-top:0;padding-top:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_lattice_model_components .lattice-live-service {display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_lattice_model_components .lattice-live-statusline {display:flex;align-items:flex-start;gap:7px;line-height:1.35;min-width:0}
+      #panel_lattice_model_components .lattice-live-dot {box-sizing:border-box;width:10px;height:10px;flex:0 0 10px;margin-top:3px;border-radius:50%;border:1px solid var(--color-border);background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_lattice_model_components .lattice-live-dot.is-on {background:#bfe8b8;border-color:#8dc784}
+      #panel_lattice_model_components .lattice-live-dot.is-busy {background:var(--color-accent);border-color:var(--color-accent);opacity:.65}
+      #panel_lattice_model_components .lattice-live-dot.is-error {background:var(--color-error,#d33);border-color:var(--color-error,#d33)}
+      #panel_lattice_model_components .lattice-live-status-text {font-size:13px;min-width:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-project-statusline {margin-top:1px}
+      #panel_lattice_model_components .lattice-live-port-input, #panel_lattice_model_components .lattice-live-gameid-input, #panel_lattice_model_components .lattice-live-command-input {display:block;width:100%;box-sizing:border-box;min-width:0}
+      #panel_lattice_model_components .lattice-live-command-input {padding-right:30px}
+      #panel_lattice_model_components .lattice-live-service-actions, #panel_lattice_model_components .lattice-live-temp-actions {display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 0}
+      #panel_lattice_model_components .lattice-live-button {flex:1 1 0;min-width:0;white-space:normal}
+      #panel_lattice_model_components .lattice-live-button:disabled {opacity:.5}
+      #panel_lattice_model_components .lattice-live-service-actions .lattice-live-button {flex:1 1 0}
+      #panel_lattice_model_components .lattice-live-message {margin:0;white-space:normal}
+      #panel_lattice_model_components .lattice-live-copy-button {display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;min-width:0;padding:0;flex:none}
+      #panel_lattice_model_components .lattice-live-copy-button i {font-size:18px;line-height:1;margin:0}
+      #panel_lattice_model_components .lattice-live-copy-button:disabled {opacity:.5}
+      #panel_lattice_model_components .lattice-live-copy-button.is-inline {width:28px;height:26px}
+      #panel_lattice_model_components .lattice-live-copy-button.is-inline i {font-size:16px}
+      #panel_lattice_model_components .lattice-live-projects-heading {font-size:12px;font-weight:600;padding-bottom:4px;margin:8px 0 0;border-bottom:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-live-project {display:flex;flex-direction:column;gap:4px;padding:8px 0 2px;border-top:1px solid var(--color-border);min-width:0}
+      #panel_lattice_model_components .lattice-live-project-title {font-size:13px;font-weight:600;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-command-wrap {position:relative;display:flex;align-items:center;min-width:0}
+      #panel_lattice_model_components .lattice-live-command-wrap .lattice-live-copy-button {position:absolute;right:3px;top:50%;transform:translateY(-50%)}
+      #panel_lattice_model_components .lattice-live-project-actions {display:flex;gap:10px;align-items:center;flex-wrap:nowrap;margin:4px 0 0}
+      #panel_lattice_model_components .lattice-live-project-actions .lattice-live-button {flex:0 0 46%}
+      #panel_lattice_model_components .lattice-live-auto {display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;font-size:12px;line-height:1.2;margin:0;cursor:pointer;white-space:normal}
+      #panel_lattice_model_components .lattice-live-auto input {width:auto;min-width:0;flex:none;margin:0}
+      #panel_lattice_model_components .lattice-live-project-status {font-size:13px;font-weight:600}
+      #panel_lattice_model_components .lattice-live-project-hint, #panel_lattice_model_components .lattice-live-project-error, #panel_lattice_model_components .lattice-live-gameid-error {margin:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-batch-message {margin:0}
+      #lattice_live_clients .lattice-live-client-dialog {max-height:60vh;overflow:auto;min-width:420px}
+      #lattice_live_clients .lattice-live-connection {border:1px solid var(--color-border);border-radius:4px;padding:6px;margin:0 0 6px}
+      #lattice_live_clients .lattice-live-connection.is-active {border-color:var(--color-accent)}
+      #lattice_live_clients .lattice-live-connection-title {font-size:13px;margin-bottom:3px}
+      #lattice_live_clients .lattice-hint {font-size:11px;opacity:.72;white-space:normal;overflow-wrap:anywhere;margin:2px 0}
+      #lattice_live_clients .lattice-live-connection .lattice-row {display:flex;gap:6px;margin-top:5px}
+      #panel_lattice_model_components .lattice-constant-toggles, #panel_lattice_model_components .lattice-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
+      #panel_lattice_model_components .lattice-constant-toggles .lattice-field, #panel_lattice_model_components .lattice-mask-toggles .lattice-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
+      #panel_lattice_model_components .lattice-constant-toggles input, #panel_lattice_model_components .lattice-mask-toggles input {width:auto;flex:none;margin:0}
+      #panel_lattice_model_components .lattice-constant-toggles .lattice-label, #panel_lattice_model_components .lattice-mask-toggles .lattice-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+      #panel_lattice_model_components .lattice-ik-coordinate-disabled {opacity:.4;pointer-events:none}
+      #panel_lattice_model_components .lattice-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
+      #panel_lattice_model_components .lattice-lib-ik-preview label {margin:0;cursor:pointer}
+      #panel_lattice_model_components .lattice-lib-ik-preview input {margin:0;flex:none}
+      #panel_lattice_model_components .lattice-field {padding:6px 0;border-top:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-field.is-disabled {opacity:.4;pointer-events:none}
+      #panel_lattice_model_components .lattice-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
+      #panel_lattice_model_components .lattice-label {display:block;margin-bottom:5px;font-size:12px}
+      #panel_lattice_model_components .lattice-label input {margin-right:6px}
+      #panel_lattice_model_components .lattice-status {color:var(--color-accent);padding:6px 0;white-space:normal}
+      #panel_lattice_model_components .lattice-hint {font-size:11px;opacity:.72;white-space:normal}
+      #panel_lattice_model_components .lattice-error {color:var(--color-error, #d33);font-size:11px;white-space:normal}
+      #panel_lattice_model_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
+      #panel_lattice_model_components summary {cursor:pointer;font-size:12px;padding:4px 0}
+      #panel_lattice_model_components .lattice-quick button {flex:1;min-height:32px;color:var(--color-accent)}
+      #panel_lattice_model_components select {max-width:100%;margin-right:5px}
+      #panel_lattice_model_components .lattice-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
+      #panel_lattice_model_components .lattice-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
+      #panel_lattice_model_components .lattice-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
+      #panel_lattice_model_components .lattice-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
+      #panel_lattice_model_components .lattice-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+      .lattice-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
+      .lattice-particle-palette .sp-palette-row {display:flex;clear:both}
+      .lattice-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
     `);
     configDisposers.push(() => style.delete());
     const outlinerStyle = Blockbench.addCSS(nativeIkOutlinerCss());
     configDisposers.push(() => outlinerStyle.delete());
-    const tool = new Tool("kasuga_config_tool", {
+    const tool = new Tool("lattice_config_tool", {
       name: "Lattice 骨骼配置",
       icon: "account_tree",
-      modes: ["kasuga_ik_mode", "kasuga_physics_mode"],
+      modes: ["lattice_ik_mode", "lattice_physics_mode"],
       transformerMode: "hidden",
       selectElements: false,
     });
     configDisposers.push(() => tool.delete());
     for (const mode of ["ik", "physics"])
       modes.push(
-        new Mode(`kasuga_${mode}_mode`, {
+        new Mode(`lattice_${mode}_mode`, {
           name: mode === "ik" ? "IK 配置模式" : "物理配置模式",
           icon: mode === "ik" ? "account_tree" : "sports_baseball",
           default_tool: tool.id,
@@ -5531,6 +9658,7 @@
           condition: () => !!Project && !Format.image_editor,
           onSelect() {
             configMode = mode;
+            panelTab = mode;
             refreshConfig(true);
           },
           onUnselect() {
@@ -5553,8 +9681,8 @@
     configDisposers.push(() => {
       outliner.condition = oldCondition;
     });
-    configPanel = new Panel("kasuga_components", {
-      name: "Lattice 骨骼组件",
+    configPanel = new Panel("lattice_model_components", {
+      name: "LATTICE",
       icon: "tune",
       condition: () => !!Project && (inConfigMode() || Modes.edit),
       resizable: true,
@@ -5563,6 +9691,14 @@
       default_position: { slot: "left_bar", height: 600, sidebar_index: 0 },
       min_height: 240,
     });
+    function revealConfigPanelHost() {
+      if (!configPanel) return;
+      const host = configPanel.getHostPanel?.();
+      if (!host || !host.folded || host.open_attached_panel !== configPanel) return;
+      host.fold(false);
+      host.update?.();
+    }
+    listen(Blockbench, "select_mode", () => revealConfigPanelHost());
     const addDomListener = (type, fn) => {
       document.addEventListener(type, fn, true);
       configDisposers.push(() => document.removeEventListener(type, fn, true));
@@ -5626,30 +9762,111 @@
     ])
       listen(Blockbench, event, () => {
         if (!drag && !picking && !committingLibIk) {
-          restoreSync();
           refreshConfig(true);
         }
       });
     for (const event of ["unselect_project", "close_project"])
-      listen(Blockbench, event, () => {
+      listen(Blockbench, event, (payload) => {
         picking = null;
         endDrag(false);
         disposeEditor();
         selectionKey = "";
+        if (event === "close_project" && payload && payload.project) {
+          liveGameIdOverrides.delete(payload.project);
+          liveGameIdErrors.delete(payload.project);
+          liveGameIdDrafts.delete(payload.project);
+          if (liveSession) {
+            try {
+              liveSession.closeProject(payload.project);
+            } catch {}
+          }
+        }
+        requestLivePanelPaint();
       });
+    const pendingSaveProjects = new Map();
     for (const codec of [
       Codecs.project,
       Codecs.java_block,
       Codecs.bedrock,
     ].filter(Boolean)) {
+      const oldCompile = codec.compile;
+      if (typeof oldCompile === "function") {
+        const wrappedCompile = function (...args) {
+          pendingSaveProjects.set(codec, Project);
+          return oldCompile.apply(this, args);
+        };
+        codec.compile = wrappedCompile;
+        configDisposers.push(() => {
+          if (codec.compile === wrappedCompile) codec.compile = oldCompile;
+        });
+      }
+      const oldWrite = codec.write;
+      if (typeof oldWrite === "function") {
+        const wrappedWrite = function (...args) {
+          pendingSaveProjects.set(codec, Project);
+          return oldWrite.apply(this, args);
+        };
+        codec.write = wrappedWrite;
+        configDisposers.push(() => {
+          if (codec.write === wrappedWrite) codec.write = oldWrite;
+        });
+      }
       const old = codec.afterSave;
       const wrapped = function (...args) {
-        const result = old.apply(this, args),
-          project = Project;
-        restoreSync();
-        persistSync(project);
-        if (syncConfigs.get(project)?.enabled)
-          guarded(() => syncToGame(project))();
+        const path = args[0],
+          captured = pendingSaveProjects.get(codec);
+        // The host afterSave callback writes to the global Project; when an async
+        // save finishes after switching tabs, preserve the real active project.
+        const globalBefore =
+          captured && Project && captured !== Project
+            ? {
+                save_path: Project.save_path,
+                export_path: Project.export_path,
+                export_codec: Project.export_codec,
+                name: Project.name,
+                saved: Project.saved,
+              }
+            : null;
+        const result = old.apply(this, args);
+        if (globalBefore) {
+          try {
+            Object.assign(Project, globalBefore);
+          } catch {}
+        }
+        let project = null;
+        if (captured && getOpenProjects().includes(captured)) project = captured;
+        if (!project && path)
+          project =
+            getOpenProjects().find(
+              (item) =>
+                item && (item.save_path === path || item.export_path === path),
+            ) || null;
+        if (!project) project = captured || null;
+        const projectFileSave =
+          codec === Codecs.project ||
+          (typeof path === "string" && /\.bbmodel$/i.test(path));
+        if (captured && captured !== Project && path && projectFileSave) {
+          // Keep the captured project carrying the freshly saved path for our sync logic.
+          try {
+            if (codec === Codecs.project) captured.save_path = path;
+            else {
+              captured.export_path = path;
+              captured.export_codec = codec.id;
+            }
+            captured.name = liveBasename(path).replace(/\.\w+$/, "");
+            captured.saved = true;
+          } catch {}
+        }
+        if (project) {
+          const session = ensureLiveSession();
+          const autoEnabled = !!(project && session && session.isAuto(project));
+          if (autoEnabled && projectFileSave)
+            guarded(() => {
+              session.onSaved({ project, path });
+            })();
+        }
+        pendingSaveProjects.delete(codec);
+        requestLivePanelPaint();
         return result;
       };
       codec.afterSave = wrapped;
@@ -5657,94 +9874,206 @@
         if (codec.afterSave === wrapped) codec.afterSave = old;
       });
     }
+    if (livePanelTimer) clearInterval(livePanelTimer);
+    livePanelTimer = setInterval(() => {
+      if (livePanelIsConnected()) {
+        if (isDesktopHost() && liveSession) {
+          try {
+            liveSession.refresh();
+          } catch {}
+        }
+        paintLivePanel();
+      }
+    }, 1000);
+    configDisposers.push(() => {
+      if (livePanelTimer) {
+        clearInterval(livePanelTimer);
+        livePanelTimer = null;
+      }
+    });
     refreshConfig(true);
+    // Blockbench skips the constructor placement when persisted panel data has
+    // attached_to set, and plugin load does not run updateInterfacePanels after
+    // onload. Re-apply the layout so the panel is visible immediately in edit
+    // mode (and its host tablist picks up the attached node) without waiting for
+    // a mode switch.
+    if (configPanel) {
+      const hostId = configPanel.attached_to;
+      if (hostId && !Interface.Panels[hostId]) {
+        configPanel.position_data.attached_to = "";
+        configPanel.position_data.attached_index = 0;
+        configPanel.moveTo(configPanel.slot);
+      }
+      if (typeof updateInterfacePanels === "function") updateInterfacePanels();
+      revealConfigPanelHost();
+    }
   }
-  let lightDialog;
-  function editLight() {
-    const node = Locator.selected?.find((entry) => entry.lattice_light?.type);
-    if (!node) throw Error("请先选中 Lattice 光源定位点。");
+  let latticePanelValidationError = "";
+  function latticePanelEdited(elements) {
     stopPreview();
-    validate(capture());
-    lightDialog?.delete();
-    const light = node.lattice_light;
-    const colorpicker = new ColorPicker({id: "kasuga_light_color", name: "光源颜色", private: true, palette: true, value: light.color ?? "#ffffff"});
-    colorpicker.jq.spectrum("option", "showAlpha", false);
-    lightDialog = new Dialog({
-      id: "kasuga_light", title: `光源 · ${node.name}`,
-      form: {
-        enabled: {label: "启用", type: "checkbox", value: light.enabled !== false},
-        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光"}, value: light.type ?? "point"},
-        color: {label: "颜色 / HEX", type: "color", colorpicker, value: light.color ?? "#ffffff"},
-        use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: light.temperature !== undefined},
-        temperature: {label: "色温（K）", type: "number", value: light.temperature ?? 6500, min: 1000, max: 40000},
-        intensity: {label: "强度", type: "number", value: light.intensity ?? 4, min: 0, max: 1e6},
-        range: {label: "作用半径（像素，16 = 1 方块）", type: "number", value: light.range ?? 256, min: .001, max: 1e6},
-        width: {label: "面光宽度（像素）", type: "number", value: light.width ?? 16, min: .001, max: 1e6},
-        height: {label: "面光高度（像素）", type: "number", value: light.height ?? 16, min: .001, max: 1e6},
-        two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: !!light.two_sided},
-        density: {label: "体积介质密度（每方块）", type: "number", value: light.density ?? .08, min: 0, max: 100},
-        anisotropy: {label: "体积散射各向异性", type: "number", value: light.anisotropy ?? 0, min: -.9, max: .9},
-      },
-      onConfirm(result) {
-        guarded(() => {
-          const {use_temperature, ...values} = result;
-          values.color = typeof values.color === "string" ? values.color : values.color.toHexString();
-          const next = {...light, ...values};
-          if (!use_temperature) delete next.temperature;
-          saveNode(node, "lattice_light", next, "编辑 Lattice 光源");
-          this.hide();
-        })();
-      },
-    });
-    const oldDelete = lightDialog.delete;
-    lightDialog.delete = function () { colorpicker.delete(); oldDelete.call(this); };
-    lightDialog.show();
+    if (Project) Project.saved = false;
+    for (const node of elements || []) if (isLatticeLightNode(node)) updateLightWireframes();
+    if (!Project) return;
+    try {
+      validate(capture());
+      latticePanelValidationError = "";
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (message !== latticePanelValidationError) {
+        latticePanelValidationError = message;
+        Blockbench.showQuickMessage("Lattice 校验：" + message, 4000);
+      }
+    }
   }
-  function addLight() {
-    stopPreview();
-    validate(capture());
-    const parent = Group.first_selected;
-    const objects = [];
-    Undo.initEdit({elements: objects, outliner: true});
-    const light = new Locator({name: "light", position: parent?.origin.slice() ?? [0, 0, 0],
-      lattice_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
-      .addTo(parent || "root").init();
-    objects.push(light);
-    light.select();
-    Undo.finishEdit("放置 Lattice 光源");
-    Project.saved = false;
-    editLight();
+  const LIGHT_FORM_FIELDS = {
+    enabled: {label: "启用", type: "checkbox", value: true},
+    type: {label: "光源类型", type: "select", value: "point", options: {
+      point: "点光源", area: "矩形面光源", volumetric: "球形体积光", spot: "聚光灯"}},
+    color: {label: "颜色 / HEX", type: "color", value: "#ffffff"},
+    use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: false},
+    temperature: {label: "色温（K）", type: "number", value: 6500, min: 1000, max: 40000,
+      condition: (form) => !!form?.use_temperature},
+    intensity: {label: "强度", type: "number", value: 4, min: 0, max: 1e6},
+    range: {label: "作用半径（像素，16 = 1 方块）", type: "number", value: 256, min: 0.001, max: 1e6},
+    width: {label: "面光宽度（像素）", type: "number", value: 16, min: 0.001, max: 1e6,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    height: {label: "面光高度（像素）", type: "number", value: 16, min: 0.001, max: 1e6,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: false,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    inner_angle: {label: "聚光内半角 / °（0–外半角，默认 15）", type: "number", value: 15, min: 0, max: 89,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    outer_angle: {label: "聚光外半角 / °（>0 且 <90，默认 25）", type: "number", value: 25, min: 0.001, max: 89,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    shadows: {label: "聚光灯投射模型阴影（默认开启，零旋转朝局部 +Z）", type: "checkbox", value: true,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    density: {label: "介质密度（每方块，体积光 / 聚光）", type: "number", value: 0.08, min: 0, max: 100,
+      condition: (form) => ["volumetric", "spot"].includes(form?.type ?? "point")},
+    anisotropy: {label: "介质散射各向异性（体积光 / 聚光）", type: "number", value: 0, min: -0.9, max: 0.9,
+      condition: (form) => ["volumetric", "spot"].includes(form?.type ?? "point")},
+  };
+  const EMITTER_FORM_FIELDS = {
+    enabled: {label: "启用", type: "checkbox", value: true},
+    rate: {label: "每秒发射数量", type: "number", value: 20, min: 0, max: 10000},
+    max_particles: {label: "最大存活数", type: "number", value: 256, min: 1, max: 4096},
+    space: {label: "粒子运动空间", type: "select", value: "world", options: {
+      world: "发射后独立运动", local: "跟随粒子源"}},
+    texture: {label: "游戏粒子纹理资源 ID", type: "text", value: ""},
+    lifetime: {label: "寿命（秒）", type: "number", value: 1, min: 0.01, max: 60},
+    speed: {label: "速度（像素/秒）", type: "number", value: 8, min: 0, max: 10000},
+    spread: {label: "喷射锥半角（度，+Y 方向）", type: "number", value: 15, min: 0, max: 180},
+    size: {label: "粒子尺寸（像素）", type: "number", value: 1, min: 0.01, max: 256},
+    color: {label: "颜色 / 调色板（也可输入 HEX）", type: "color", value: "#ff8844"},
+    gravity: {label: "加速度（像素/秒²）", type: "vector", dimensions: 3, value: [0, 0, 0]},
+  };
+  // Nested native InputForm inside one outer form bar. Registered through the
+  // native FormElement type registry, used by the element panel properties.
+  function nestedFormValueKey(key, value) {
+    if (value && typeof value === "object") {
+      if (typeof value.toHexString === "function")
+        return value.toHexString().toLowerCase();
+      if (Array.isArray(value) || typeof value === "object") {
+        try {
+          return JSON.stringify(value);
+        } catch {
+          return String(value);
+        }
+      }
+    }
+    if (key === "color" && typeof value === "string")
+      return value.toLowerCase();
+    return value;
   }
-  let emitterDialog;
-  function editEmitter() {
-    const node = Locator.selected?.find((l) => l.lattice_emitter?.particle);
-    if (!node) throw Error("请先选中 Lattice 粒子源定位点。");
-    stopPreview();
-    validate(capture());
-    const e = node.lattice_emitter,
-      p = e.particle || {};
-    emitterDialog?.hide();
-    emitterDialog?.delete();
-    const colorpicker = new ColorPicker({
-      id: "kasuga_particle_color",
-      name: "粒子颜色",
-      private: true,
-      palette: true,
-      value: p.color ?? "#ff8844",
-    });
-    colorpicker.jq.spectrum("option", "showAlpha", false);
-    colorpicker.jq.spectrum(
-      "option",
-      "containerClassName",
-      "kasuga-particle-palette",
+  function nestedFormSnapshot(result) {
+    return Object.fromEntries(
+      Object.entries(result || {}).map(([key, value]) => [
+        key,
+        nestedFormValueKey(key, value),
+      ]),
     );
+  }
+  const LatticeFieldsInput = typeof FormElement !== "undefined"
+    ? class LatticeFieldsInput extends FormElement {
+        build(bar) {
+          super.build(bar);
+          bar.classList.add("full_width_dialog_bar");
+          this.pendingChangedKeys = null;
+          this.nested = new InputForm(this.options.fields || {});
+          if (this.options.setupPicker) this.options.setupPicker(this.nested);
+          this.nested.node.classList.add("lattice-element-fields");
+          this.baselineSnapshot = nestedFormSnapshot(this.nested.getResult());
+          this.nested.on("input", ({ changed_keys: changedKeys }) => {
+            const result = this.nested.getResult();
+            const snapshot = nestedFormSnapshot(result);
+            const baseline = this.baselineSnapshot;
+            let changed = [];
+            if (baseline) {
+              for (const key of Object.keys(snapshot)) {
+                if (
+                  !Object.prototype.hasOwnProperty.call(baseline, key) ||
+                  baseline[key] !== snapshot[key]
+                )
+                  changed.push(key);
+              }
+            } else if (Array.isArray(changedKeys)) {
+              changed = changedKeys.slice();
+            }
+            this.pendingChangedKeys = changed;
+            try {
+              this.change();
+            } finally {
+              this.pendingChangedKeys = null;
+              this.baselineSnapshot = snapshot;
+            }
+          });
+          bar.append(this.nested.node);
+        }
+        getValue() {
+          if (!this.nested) return {};
+          const result = this.nested.getResult();
+          if (!Array.isArray(this.pendingChangedKeys)) return result;
+          const patch = {};
+          for (const key of this.pendingChangedKeys)
+            if (Object.prototype.hasOwnProperty.call(result, key))
+              patch[key] = result[key];
+          Object.defineProperty(patch, LATTICE_FORM_PATCH, {
+            value: true,
+            enumerable: false,
+          });
+          return patch;
+        }
+        setValue(value) {
+          if (!this.nested) return;
+          this.nested.setValues((this.options.mapIn || (v => v))(value), false);
+          this.nested.updateValues({cause: "update_value"});
+          this.baselineSnapshot = nestedFormSnapshot(this.nested.getResult());
+        }
+        delete() {
+          if (this.nested) this.nested.delete();
+          this.nested = null;
+          this.pendingChangedKeys = null;
+          this.baselineSnapshot = null;
+        }
+      }
+    : null;
+  if (typeof FormElement !== "undefined" && FormElement.registerType && LatticeFieldsInput)
+    FormElement.registerType("lattice_fields", LatticeFieldsInput);
+  let particlePaletteObserver = null;
+  function setupParticleColorPalette(form) {
+    const colorpicker = form?.form_data?.color?.colorpicker;
+    if (!colorpicker || !colorpicker.jq || !colorpicker.jq.spectrum) return;
+    colorpicker.jq.spectrum("option", "showAlpha", false);
+    colorpicker.jq.spectrum("option", "showPalette", true);
+    colorpicker.jq.spectrum("option", "containerClassName", "lattice-particle-palette");
     colorpicker.jq.spectrum("option", "palette", [
       ["#ffffff", "#aaaaaa", "#333333", "#ff8844", "#ff4444", "#ffdd55"],
       ["#55dd88", "#22aaff", "#6666ff", "#aa55ff", "#ff55cc", "#88eeee"],
     ]);
     const paletteNode = colorpicker.jq
       .spectrum("container")[0]
-      .querySelector(".sp-palette");
+      ?.querySelector(".sp-palette");
+    if (!paletteNode) return;
+    if (particlePaletteObserver) particlePaletteObserver.disconnect();
     const flattenPalette = () => {
       const swatches = [...paletteNode.querySelectorAll(".sp-thumb-el")];
       if (swatches.every((swatch) => swatch.parentNode === paletteNode)) return;
@@ -5765,115 +10094,23 @@
         }),
       );
     };
-    const paletteObserver = new MutationObserver(flattenPalette);
-    paletteObserver.observe(paletteNode, { childList: true });
+    particlePaletteObserver = new MutationObserver(flattenPalette);
+    particlePaletteObserver.observe(paletteNode, { childList: true });
     flattenPalette();
-    emitterDialog = new Dialog({
-      id: "kasuga_emitter",
-      title: `粒子源 · ${node.name}`,
-      form: {
-        enabled: {
-          label: "启用",
-          type: "checkbox",
-          value: e.enabled !== false,
-        },
-        rate: {
-          label: "每秒发射数量",
-          type: "number",
-          value: e.rate ?? 20,
-          min: 0,
-          max: 10000,
-        },
-        max_particles: {
-          label: "最大存活数",
-          type: "number",
-          value: e.max_particles ?? 256,
-          min: 1,
-          max: 4096,
-        },
-        space: {
-          label: "粒子运动空间",
-          type: "select",
-          options: { world: "发射后独立运动", local: "跟随粒子源" },
-          value: e.space ?? "world",
-        },
-        texture: {
-          label: "游戏粒子纹理资源 ID",
-          type: "text",
-          value: p.texture ?? "",
-        },
-        lifetime: {
-          label: "寿命（秒）",
-          type: "number",
-          value: p.lifetime ?? 1,
-          min: 0.01,
-          max: 60,
-        },
-        speed: {
-          label: "速度（像素/秒）",
-          type: "number",
-          value: p.speed ?? 8,
-          min: 0,
-          max: 10000,
-        },
-        spread: {
-          label: "喷射锥半角（度，+Y 方向）",
-          type: "number",
-          value: p.spread ?? 15,
-          min: 0,
-          max: 180,
-        },
-        size: {
-          label: "粒子尺寸（像素）",
-          type: "number",
-          value: p.size ?? 1,
-          min: 0.01,
-          max: 256,
-        },
-        color: {
-          label: "颜色 / 调色板（也可输入 HEX）",
-          type: "color",
-          colorpicker,
-          value: p.color ?? "#ff8844",
-        },
-        gravity: {
-          label: "加速度（像素/秒²）",
-          type: "vector",
-          dimensions: 3,
-          value: p.gravity ?? [0, 0, 0],
-        },
-      },
-      onConfirm(result) {
-        guarded(() => {
-          const { enabled, rate, max_particles, space, ...particle } = result;
-          particle.color =
-            typeof particle.color === "string"
-              ? particle.color
-              : particle.color.toHexString();
-          saveNode(
-            node,
-            "lattice_emitter",
-            {
-              ...e,
-              enabled,
-              rate,
-              max_particles,
-              space,
-              particle: { ...p, ...particle },
-            },
-            "编辑 Lattice 粒子源",
-          );
-          this.hide();
-        })();
-      },
-    });
-    const oldDelete = emitterDialog.delete;
-    emitterDialog.delete = function () {
-      paletteObserver.disconnect();
-      colorpicker.delete();
-      oldDelete.call(this);
-    };
-    emitterDialog.show();
+  }
+  function addLight() {
+    stopPreview();
+    validate(capture());
+    const parent = Group.first_selected;
+    const objects = [];
+    Undo.initEdit({elements: objects, outliner: true});
+    const light = new Locator({name: "light", position: parent?.origin.slice() ?? [0, 0, 0],
+      lattice_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
+      .addTo(parent || "root").init();
+    objects.push(light);
+    light.select();
+    Undo.finishEdit("添加Lattice光源");
+    Project.saved = false;
   }
   function addEmitter() {
     stopPreview();
@@ -5903,9 +10140,10 @@
       .init();
     l.select();
     objects.push(l);
-    Undo.finishEdit("新增 Lattice 粒子源");
-    editEmitter();
+    Undo.finishEdit("添加Lattice粒子源");
+    Project.saved = false;
   }
+
   function editJson() {
     stopPreview();
     const node = Group.first_selected || Locator.selected?.[0];
@@ -5913,7 +10151,7 @@
     const property =
       node instanceof Group ? "lattice_components" : node.lattice_light?.type ? "lattice_light" : "lattice_emitter";
     new Dialog({
-      id: "kasuga_json",
+      id: "lattice_json",
       title: "组件 JSON",
       form: {
         json: {
@@ -6027,10 +10265,35 @@
       const node = locatorList().find((entry) => entry.uuid === light.id);
       const color = lightTint(light);
       const object = new THREE.Group();
-      const geometry = light.type === "area" ? new THREE.PlaneGeometry(light.width ?? 16, light.height ?? 16)
-        : new THREE.SphereGeometry(light.type === "volumetric" ? light.range ?? 256 : 2, 16, 10);
-      object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .6, depthWrite: false})));
-      object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
+      const shape = lightPreviewShape(light);
+      let geometry;
+      if (shape.kind === "area")
+        geometry = new THREE.PlaneGeometry(shape.width, shape.height);
+      else if (shape.kind === "volumetric")
+        geometry = new THREE.SphereGeometry(shape.range, 16, 10);
+      else if (shape.kind === "spot") {
+        geometry = new THREE.ConeGeometry(Math.max(.001, shape.outerRadius), shape.length, 24, 1, true);
+        geometry.translate(0, -shape.length / 2, 0);
+        geometry.rotateX(-Math.PI / 2);
+      } else geometry = new THREE.SphereGeometry(2, 16, 10);
+      const markerMaterial = {color, wireframe: true, transparent: true, opacity: .6, depthWrite: false};
+      if ((shape.kind === "area" && shape.twoSided) || shape.kind === "spot")
+        markerMaterial.side = THREE.DoubleSide;
+      object.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial(markerMaterial)));
+      if (shape.kind === "spot") {
+        const spotLight = new THREE.SpotLight(color, light.intensity ?? 4, shape.range, shape.outerRadians, shape.penumbra, 2);
+        spotLight.position.set(0, 0, 0);
+        spotLight.target.position.set(0, 0, 1);
+        object.add(spotLight, spotLight.target);
+        if (shape.innerAngle > 0) {
+          const innerGeometry = new THREE.ConeGeometry(Math.max(.001, shape.innerRadius), shape.length, 24, 1, true);
+          innerGeometry.translate(0, -shape.length / 2, 0);
+          innerGeometry.rotateX(-Math.PI / 2);
+          object.add(new THREE.Mesh(innerGeometry, new THREE.MeshBasicMaterial({color, wireframe: true, transparent: true, opacity: .35, depthWrite: false, side: THREE.DoubleSide})));
+        }
+      } else {
+        object.add(new THREE.PointLight(color, light.intensity ?? 4, light.range ?? 256, 2));
+      }
       object.visible = light.enabled !== false;
       object.name = "Lattice light: " + light.id;
       overlay.add(object);
@@ -6475,15 +10738,25 @@
     target.on(event, callback);
     listeners.push(() => target.removeListener(event, callback));
   }
-  Plugin.register("kasuga_model_components", {
+  Plugin.register("lattice_model_components", {
     title: "Lattice Model Components",
     author: "Lattice contributors",
     description:
       "Lattice：骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
+    about:
+      "Lattice Model Components：在 Blockbench 中编辑与预览 Lattice 模型扩展，包含 lib IK、物理骨骼、粒子源、光源与本地保存自动同步。\n\n" +
+      "IK、物理与同步设置位于 LATTICE 侧栏；粒子源与光源参数位于原生“元素”面板。\n" +
+      "当前版本 0.5.0；最低支持 Blockbench 5.1.0，开发验证使用 Blockbench 5.1.0 与 5.2.4。\n\n" +
+      "本插件为单文件脚本，可通过 Blockbench 的“从文件加载插件”安装；文件名需与插件 id lattice_model_components 对应。",
     icon: "account_tree",
     version: "0.5.0",
-    min_version: "4.12.0",
+    min_version: "5.1.0",
     variant: "both",
+    repository: "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
+    website: "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
+    bug_tracker:
+      "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin/issues",
+    contributors: ["LingshijunRenzy"],
     tags: [
       "Minecraft: Java Edition",
       "Minecraft: Bedrock Edition",
@@ -6493,6 +10766,31 @@
       if (actions.length) return;
       originalJavaLocators = Formats.java_block.locators;
       Formats.java_block.locators = true;
+      // Let the outliner's sidebar splitter resize the transform/element panel
+      // group through the native resizable_static_height_panels drag path.
+      if (Interface.Panels.transform) {
+        const transformPanel = Interface.Panels.transform;
+        const wasTransformResizable = transformPanel.resizable;
+        transformPanel.resizable = true;
+        listeners.push(() => {
+          transformPanel.resizable = wasTransformResizable;
+        });
+        // Heal a stale user-fixed outliner height (persisted by drags made under
+        // older plugin builds): while the transform group itself is not fixed,
+        // the growable outliner must keep absorbing the remaining sidebar space,
+        // otherwise the native margin-top:auto leaves a dead gap under the
+        // element panel.
+        const outlinerPanel = Interface.Panels.outliner;
+        if (
+          outlinerPanel &&
+          outlinerPanel.position_data.fixed_height &&
+          !transformPanel.position_data.fixed_height
+        ) {
+          outlinerPanel.position_data.fixed_height = false;
+          outlinerPanel.update();
+          if (typeof updateInterfacePanels === "function") updateInterfacePanels();
+        }
+      }
       properties.push(
         new Property(Group, "object", "lattice_components", {
           default: () => ({}),
@@ -6501,9 +10799,39 @@
         new Property(Group, "object", "lattice_bone", { default: () => ({}) }),
         new Property(Locator, "object", "lattice_emitter", {
           default: () => ({}),
+          merge: mergeLatticeEmitterProperty,
+          condition: latticeEmitterPanelCondition,
+          inputs: {
+            element_panel: {
+              input: {
+                type: "lattice_fields",
+                full_width: true,
+                fields: EMITTER_FORM_FIELDS,
+                mapIn: latticeEmitterFormValues,
+                setupPicker: setupParticleColorPalette,
+              },
+              onChange: (value, elements) => latticePanelEdited(elements),
+            },
+          },
         }),
-        new Property(Locator, "object", "lattice_light", {default: () => ({})}),
+        new Property(Locator, "object", "lattice_light", {
+          default: () => ({}),
+          merge: mergeLatticeLightProperty,
+          condition: latticeLightPanelCondition,
+          inputs: {
+            element_panel: {
+              input: {
+                type: "lattice_fields",
+                full_width: true,
+                fields: LIGHT_FORM_FIELDS,
+                mapIn: latticeLightFormValues,
+              },
+              onChange: (value, elements) => latticePanelEdited(elements),
+            },
+          },
+        }),
       );
+      startLiveSyncService();
       installConfigUI();
       listen(Blockbench, "create_undo_save", ({save,aspects}) => {
         if (aspects.lattice_metadata) {
@@ -6518,20 +10846,15 @@
         }
       });
       for (const [id, name, icon, fn] of [
-        ["kasuga_ik", "Lattice：编辑 IK", "account_tree", editIk],
         [
-          "kasuga_physics",
+          "lattice_physics",
           "Lattice：编辑物理骨骼",
           "sports_baseball",
           editPhysics,
         ],
-        ["kasuga_add_emitter", "Lattice：新增粒子源", "flare", addEmitter],
-        ["kasuga_edit_emitter", "Lattice：编辑粒子源", "tune", editEmitter],
-        ["kasuga_add_light", "Lattice：放置光源", "lightbulb", addLight],
-        ["kasuga_edit_light", "Lattice：编辑光源", "tune", editLight],
-        ["kasuga_component_json", "Lattice：组件 JSON", "code", editJson],
+        ["lattice_component_json", "Lattice：组件 JSON", "code", editJson],
         [
-          "kasuga_preview",
+          "lattice_preview",
           "Lattice：开始 / 停止预览",
           "play_arrow",
           startPreview,
@@ -6545,6 +10868,29 @@
         });
         actions.push(action);
         MenuBar.addAction(action, "tools");
+      }
+      // Adding lights and emitters lives in the outliner "添加元素" dropdown
+      // (the native add_element side menu); editing uses the native element panel.
+      const addElementMenu = BarItems.add_element?.side_menu;
+      for (const [id, name, icon, fn] of [
+        ["lattice_add_emitter", "添加Lattice粒子源", "flare", addEmitter],
+        ["lattice_add_light", "添加Lattice光源", "lightbulb", addLight],
+      ]) {
+        const action = new Action(id, {
+          name,
+          icon,
+          category: "edit",
+          condition: () => !!Project && Format.locators && Modes.edit,
+          click: guarded(fn),
+        });
+        actions.push(action);
+        if (addElementMenu) {
+          addElementMenu.addAction(action);
+          listeners.push(() => {
+            const index = addElementMenu.structure.indexOf(action);
+            if (index >= 0) addElementMenu.structure.splice(index, 1);
+          });
+        }
       }
       for (const [id, kind] of [
         ["project", "bbmodel"],
@@ -6595,6 +10941,7 @@
           if (preview && !preview.libIk && !preview.manual && !(Animator.open && Timeline.playing)) preview.tick();
           if (!preview?.libIk) updateEditor();
           updateIkArrows();
+          updateLightWireframes();
         }),
       );
       listen(
@@ -6617,7 +10964,7 @@
         if (!preview?.libIk) stopPreview();
       });
       // Available for console diagnostics and repeatable real-host smoke tests; not persisted.
-      window.KasugaModelComponents = {
+      window.LatticeModelComponents = {
         ...api,
         capture,
         startPreview,
@@ -6625,14 +10972,14 @@
         hydrate,
         exportModel,
         addLight,
-        editLight,
+        addEmitter,
         enterConfigMode,
         refreshConfig,
         createLibIk, commitLibIk, renderLibIk,
         updateIkArrows, clearIkArrows,
+        updateLightWireframes, clearLightWireframes,
         beginBonePick,
         commitConfig,
-        syncToGame,
         get configPanel() {
           return configPanel;
         },
@@ -6645,18 +10992,22 @@
         get preview() {
           return preview;
         },
+        get liveSession() {
+          return liveSession;
+        },
+        get liveServer() {
+          return liveServer;
+        },
+        get panelTab() {
+          return panelTab;
+        },
       };
     },
     onunload() {
+      stopLiveSyncService();
       disposeCoordinateToolbars();
       destroyLibIkUI();
       disposeLibIkBar();
-      lightDialog?.hide();
-      lightDialog?.delete();
-      lightDialog = null;
-      emitterDialog?.hide();
-      emitterDialog?.delete();
-      emitterDialog = null;
       endDrag(false);
       picking = null;
       modes.splice(0).forEach((mode) => {
@@ -6665,7 +11016,20 @@
         if (Keybinds.extra[mode.id] === mode) delete Keybinds.extra[mode.id];
       });
       disposeEditor();
+      const attachedHost = configPanel?.attached_to && Interface.Panels[configPanel.attached_to];
+      const attachedWasOpen = !!(
+        configPanel && attachedHost && attachedHost.open_attached_panel === configPanel
+      );
+      const attachedPanelId = configPanel?.id;
       configPanel?.delete();
+      if (attachedWasOpen && attachedHost) {
+        // delete() -> updateInterfacePanels() resets the host's selected tab
+        // because the panel is briefly missing. Restore the id in the persisted
+        // mode position data so the newly created panel is selected on load,
+        // even when the file is re-executed in a fresh closure (dev reload).
+        attachedHost.position_data.open_tab = attachedPanelId;
+        attachedHost.customizePosition();
+      }
       configPanel = null;
       libIkPreviewInput = null;
       configDisposers
@@ -6675,10 +11039,32 @@
       stopPreview();
       listeners.splice(0).forEach((dispose) => dispose());
       clearIkArrows();
+      clearLightWireframes();
       Formats.java_block.locators = originalJavaLocators;
       actions.splice(0).forEach((action) => action.delete());
       properties.splice(0).forEach((property) => property.delete());
-      delete window.KasugaModelComponents;
+      if (particlePaletteObserver) {
+        try {
+          particlePaletteObserver.disconnect();
+        } catch {}
+        particlePaletteObserver = null;
+      }
+      if (
+        typeof FormElement !== "undefined" &&
+        FormElement.types &&
+        LatticeFieldsInput &&
+        FormElement.types.lattice_fields === LatticeFieldsInput
+      )
+        delete FormElement.types.lattice_fields;
+      if (typeof Blockbench !== "undefined" && typeof Blockbench.dispatchEvent === "function") {
+        try {
+          Blockbench.dispatchEvent("register_element_type", {
+            id: "lattice_unload",
+            constructor: null,
+          });
+        } catch {}
+      }
+      delete window.LatticeModelComponents;
     },
   });
 })();

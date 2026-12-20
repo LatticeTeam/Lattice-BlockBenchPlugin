@@ -1,7 +1,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const core = require('../kasuga_model_components.js');
+const core = require('../lattice_model_components.js');
 const rad = Math.PI / 180, copy = v => structuredClone(v);
 const mask = keys => Object.fromEntries(['px','py','pz','rx','ry','rz'].map(k => [k, keys.includes(k)]));
 function single(max = 180) {
