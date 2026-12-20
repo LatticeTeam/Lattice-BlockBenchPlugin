@@ -1626,7 +1626,7 @@
     }
     return clone(ik);
   }
-  // Same artistic temperature fit as Kasuga's LightColor (Tanner Helland, 2012).
+  // Same artistic temperature fit as Lattice's LightColor (Tanner Helland, 2012).
   function lightTint(light) {
     if (light.temperature === undefined) return light.color ?? "#ffffff";
     const temperature = light.temperature / 100;
@@ -1657,8 +1657,18 @@
         penumbra: 0,
       };
     if (type === "spot") {
-      const innerAngle = Math.max(0, Math.min(90, light.inner_angle ?? 15)),
-        outerAngle = Math.max(0, Math.min(90, light.outer_angle ?? 25)),
+      const outerAngle = clampSpotAngle(
+          light.outer_angle ?? 25,
+          0.001,
+          LATTICE_SPOT_ANGLE_MAX,
+          25,
+        ),
+        innerAngle = clampSpotAngle(
+          light.inner_angle ?? 15,
+          0,
+          outerAngle,
+          15,
+        ),
         innerRadians = (innerAngle * Math.PI) / 180,
         outerRadians = (outerAngle * Math.PI) / 180,
         penumbra =
@@ -1981,17 +1991,64 @@
   }
   function parseLiveResource(resource) {
     const match =
-      /^([a-z0-9_.-]+):(models\/[a-z0-9_./-]+\.(?:bbmodel|json))$/.exec(
+      /^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*):(models\/[a-z0-9_./-]+\.(?:bbmodel|json))$/.exec(
         resource || "",
       );
     if (
       !match ||
+      !match[1] ||
+      match[1].includes("..") ||
       match[2].split("/").some((part) => part === "." || part === ".." || !part)
     )
       throw Error(
         "模型资源 ID 必须形如 namespace:models/path/model.bbmodel（小写）",
       );
     return { full: resource, namespace: match[1], resourcePath: match[2] };
+  }
+  function livePathIsSymlink(fileSystem, pathModule, target) {
+    try {
+      if (typeof fileSystem.lstatSync === "function")
+        return fileSystem.lstatSync(target).isSymbolicLink();
+    } catch {
+      return false;
+    }
+    // Blockbench scoped fs lacks lstatSync/readlinkSync; readdir dirents still expose d_type.
+    try {
+      const parent = pathModule.dirname(target);
+      if (!fileSystem.existsSync(parent)) return false;
+      const entries = fileSystem.readdirSync(parent, { withFileTypes: true });
+      const base = pathModule.basename(target);
+      for (const entry of entries || []) {
+        if (!entry || entry.name !== base) continue;
+        if (typeof entry.isSymbolicLink === "function")
+          return entry.isSymbolicLink();
+      }
+    } catch {}
+    return false;
+  }
+  function livePathHasSymlink(fileSystem, pathModule, ancestor, target) {
+    let cursor = pathModule.resolve(target);
+    const stop = pathModule.resolve(ancestor);
+    if (cursor !== stop && !cursor.startsWith(stop + pathModule.sep))
+      return true;
+    while (cursor !== stop) {
+      if (
+        fileSystem.existsSync(cursor) &&
+        livePathIsSymlink(fileSystem, pathModule, cursor)
+      )
+        return true;
+      const parent = pathModule.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    return false;
+  }
+  function liveRealpath(fileSystem, pathModule, target) {
+    if (typeof fileSystem.realpathSync === "function")
+      return fileSystem.realpathSync(target);
+    // Blockbench scoped fs lacks realpathSync/readlinkSync; callers pair this with
+    // livePathHasSymlink below the game/pack base to keep the same containment guarantee.
+    return pathModule.resolve(target);
   }
   function livePackContext(fileSystem, pathModule, directory) {
     if (!directory || !pathModule.isAbsolute(directory))
@@ -2006,7 +2063,7 @@
         while (cursor !== root) {
           if (
             fileSystem.existsSync(cursor) &&
-            fileSystem.lstatSync(cursor).isSymbolicLink()
+            livePathIsSymlink(fileSystem, pathModule, cursor)
           )
             throw Error("同步目标含符号链接，请选择普通目录");
           cursor = pathModule.dirname(cursor);
@@ -2275,8 +2332,10 @@
     return model;
   }
   function readExtension(model, kind) {
+    // The bedrock codec dispatches `parsed` with the geometry object itself,
+    // while exports attach the extension to minecraft:geometry[0].
     const destination = kind === "bedrock" ? model["minecraft:geometry"]?.[0] : model;
-    return destination?.lattice ?? model.unhandled_root_fields?.lattice;
+    return destination?.lattice ?? model.lattice ?? model.unhandled_root_fields?.lattice;
   }
   // Unit profile along local +Y: a flat, rounded root at -1 and a pointed tail at +1.
   // Keep the endpoints unchanged so viewport picking and all drag transforms retain their frame.
@@ -2668,10 +2727,17 @@
     if (!gameStat.isDirectory()) return invalid("gameDir 不是目录");
     if (!packStat.isDirectory()) return invalid("packDir 不是目录");
     try {
-      realGameDir = fileSystem.realpathSync(normGameDir);
-      realPackDir = fileSystem.realpathSync(normPackDir);
+      realGameDir = liveRealpath(fileSystem, pathModule, normGameDir);
+      realPackDir = liveRealpath(fileSystem, pathModule, normPackDir);
+      if (
+        typeof fileSystem.realpathSync !== "function" &&
+        livePathHasSymlink(fileSystem, pathModule, normGameDir, normPackDir)
+      )
+        return invalid(
+          "packDir 解析符号链接后不在 gameDir/resourcepacks/lattice_live（拒绝符号链接逃逸）",
+        );
     } catch {
-      return invalid("gameDir 或 packDir 无法解析真实路径");
+      return invalid("gameDir 或 packDir 无法解析真实路径（路径不能包含符号链接）");
     }
     const expectedReal = pathModule.join(realGameDir, "resourcepacks", "lattice_live");
     if (
@@ -2738,12 +2804,318 @@
       message: `无法启动本机同步服务（127.0.0.1:${port}）：${(error && error.message) || code}`,
     };
   }
+  /* Blockbench 5.2.4 的插件 require 只开放 SAFE_APIS 与 fs/https/net 等权限模块，
+     不支持 "http"。这里用 net 实现 live sync 所需的最小 HTTP/1.1 适配器。 */
+  function createNetHttpServerModule(netModule) {
+    if (!netModule || typeof netModule.createServer !== "function") return null;
+    const reasons = {
+      200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
+      405: "Method Not Allowed", 408: "Request Timeout", 410: "Gone",
+      426: "Upgrade Required", 500: "Internal Server Error",
+      503: "Service Unavailable",
+    };
+    function makeEmitter() {
+      const map = new Map();
+      return {
+        on(type, fn) {
+          const list = map.get(type) || [];
+          list.push(fn);
+          map.set(type, list);
+          return this;
+        },
+        once(type, fn) {
+          const wrap = (...args) => {
+            this.removeListener(type, wrap);
+            fn(...args);
+          };
+          return this.on(type, wrap);
+        },
+        removeListener(type, fn) {
+          const list = map.get(type);
+          if (!list) return this;
+          const index = list.indexOf(fn);
+          if (index >= 0) list.splice(index, 1);
+          return this;
+        },
+        emit(type, ...args) {
+          for (const fn of [...(map.get(type) || [])]) {
+            try { fn(...args); } catch {}
+          }
+          return true;
+        },
+        listenerCount(type) {
+          return (map.get(type) || []).length;
+        },
+      };
+    }
+    function createServer(handler) {
+      const emitter = makeEmitter();
+      const sockets = new Set();
+      const netServer = netModule.createServer((socket) => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+        let buffer = Buffer.alloc(0);
+        let request = null;
+        let response = null;
+        let responseEnded = false;
+        let requestEnded = false;
+        let received = 0;
+        let failed = false;
+        let timer = null;
+
+        const clearTimer = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        };
+        const failParse = (error) => {
+          if (failed || responseEnded) return;
+          failed = true;
+          clearTimer();
+          if (emitter.listenerCount("clientError"))
+            emitter.emit("clientError", error || new Error("bad request"), socket);
+          else {
+            try {
+              socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            } catch {}
+          }
+        };
+        socket.on("close", () => {
+          sockets.delete(socket);
+          clearTimer();
+          if (response && !responseEnded && response._emitClose) response._emitClose();
+        });
+
+        const finishRequest = () => {
+          if (!request || requestEnded) return;
+          requestEnded = true;
+          if (!request._discard)
+            try { request._emit("end"); } catch {}
+        };
+        const deliverBody = () => {
+          if (!request || requestEnded) return;
+          if (received >= request._contentLength) {
+            buffer = Buffer.alloc(0);
+            return finishRequest();
+          }
+          if (!buffer.length) return;
+          const remaining = request._contentLength - received;
+          const take = Math.min(remaining, buffer.length);
+          const piece = buffer.subarray(0, take);
+          buffer = buffer.subarray(take);
+          received += piece.length;
+          if (!request._discard)
+            try { request._emit("data", piece); } catch {}
+          if (received >= request._contentLength) {
+            buffer = Buffer.alloc(0);
+            finishRequest();
+          }
+        };
+
+        const parseHead = (headEnd) => {
+          const headText = buffer.subarray(0, headEnd).toString("latin1");
+          buffer = buffer.subarray(headEnd + 4);
+          const lines = headText.split("\r\n");
+          const requestLine = (lines.shift() || "").split(" ");
+          if (requestLine.length < 3) return failParse(new Error("malformed request line"));
+          const [method, url, version] = requestLine;
+          const headers = {};
+          for (const line of lines) {
+            if (!line) continue;
+            const colon = line.indexOf(":");
+            if (colon <= 0) return failParse(new Error("malformed request header"));
+            const key = line.slice(0, colon).trim().toLowerCase();
+            const value = line.slice(colon + 1).trim();
+            headers[key] =
+              headers[key] === undefined ? value : `${headers[key]}, ${value}`;
+          }
+          if (String(headers["transfer-encoding"] || "").toLowerCase().includes("chunked"))
+            return failParse(new Error("chunked request body is not supported"));
+          let contentLength = 0;
+          if (headers["content-length"] !== undefined) {
+            contentLength = Number(headers["content-length"]);
+            if (
+              !Number.isInteger(contentLength) ||
+              contentLength < 0
+            )
+              return failParse(new Error("invalid content-length"));
+          }
+          const requestEmitter = makeEmitter();
+          const responseEmitter = makeEmitter();
+          let responseClosed = false;
+          let responseHeaders = {};
+          const emitResponseClose = () => {
+            if (responseClosed) return;
+            responseClosed = true;
+            responseEmitter.emit("close");
+          };
+          request = {
+            method,
+            url,
+            headers,
+            httpVersion: String(version).replace(/^HTTP\//, ""),
+            socket: { remoteAddress: socket.remoteAddress },
+            _contentLength: contentLength,
+            _discard: false,
+            on: (...args) => (requestEmitter.on(...args), request),
+            once: (...args) => (requestEmitter.once(...args), request),
+            removeListener: (...args) => (requestEmitter.removeListener(...args), request),
+            _emit: (...args) => requestEmitter.emit(...args),
+            resume() { request._discard = true; },
+            destroy() { try { socket.destroy(); } catch {} },
+            setTimeout(ms, callback) {
+              clearTimer();
+              if (!Number.isFinite(ms) || ms <= 0) return request;
+              timer = setTimeout(() => {
+                timer = null;
+                if (!responseEnded) {
+                  try { callback?.(); } catch {}
+                }
+              }, ms);
+              if (timer && typeof timer.unref === "function") timer.unref();
+              return request;
+            },
+          };
+          response = {
+            writableEnded: false,
+            destroyed: false,
+            statusCode: 200,
+            on: (...args) => (responseEmitter.on(...args), response),
+            once: (...args) => (responseEmitter.once(...args), response),
+            removeListener: (...args) => (responseEmitter.removeListener(...args), response),
+            _emitClose: emitResponseClose,
+            writeHead(status, headersOut = {}) {
+              response.statusCode = status;
+              responseHeaders = { ...headersOut };
+            },
+            end(payload) {
+              if (responseEnded) return;
+              responseEnded = true;
+              response.writableEnded = true;
+              clearTimer();
+              if (socket.destroyed || failed) {
+                emitResponseClose();
+                return;
+              }
+              const headersOut = { ...responseHeaders };
+              let body = payload == null ? "" : payload;
+              if (typeof body !== "string" && !Buffer.isBuffer(body))
+                body = String(body);
+              if (
+                !Object.keys(headersOut).some(
+                  (key) => key.toLowerCase() === "content-length",
+                )
+              )
+                headersOut["Content-Length"] = Buffer.byteLength(body);
+              const status = response.statusCode || 200;
+              const lines = [
+                `HTTP/1.1 ${status} ${reasons[status] || "OK"}`,
+              ];
+              for (const [key, value] of Object.entries(headersOut)) {
+                if (value === undefined || value === null) continue;
+                if (key.toLowerCase() === "connection") continue;
+                lines.push(`${key}: ${value}`);
+              }
+              lines.push("Connection: close");
+              try {
+                socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+                socket.end(body);
+              } catch {}
+              emitResponseClose();
+            },
+          };
+          try {
+            handler(request, response);
+          } catch {
+            try {
+              response.writeHead(500, { "Content-Type": "application/json" });
+              response.end('{"ok":false,"reason":"internal-error"}');
+            } catch {}
+            return;
+          }
+          deliverBody();
+        };
+
+        socket.on("data", (chunk) => {
+          if (failed) return;
+          if (requestEnded && responseEnded) return;
+          buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+          if (!request) {
+            const headEnd = buffer.indexOf("\r\n\r\n");
+            if (headEnd < 0) {
+              if (buffer.length > 16384)
+                failParse(new Error("request headers too large"));
+              return;
+            }
+            parseHead(headEnd);
+            return;
+          }
+          if (!requestEnded) deliverBody();
+        });
+      });
+      netServer.on("error", (error) => emitter.emit("error", error));
+      const server = {
+        on: (...args) => (emitter.on(...args), server),
+        once: (...args) => (emitter.once(...args), server),
+        removeListener: (...args) => (emitter.removeListener(...args), server),
+        address() {
+          return netServer.address();
+        },
+        close(callback) {
+          let called = false;
+          const done = () => {
+            if (called) return;
+            called = true;
+            if (typeof callback === "function") callback();
+          };
+          try {
+            netServer.close(done);
+          } catch {
+            done();
+          }
+          return server;
+        },
+        closeIdleConnections() {},
+        closeAllConnections() {
+          for (const socket of [...sockets]) {
+            try { socket.destroy(); } catch {}
+          }
+        },
+        listen(port, host, callback) {
+          netServer.listen(port, host, () => {
+            if (typeof callback === "function") callback();
+          });
+          return server;
+        },
+      };
+      return server;
+    }
+    return { createServer };
+  }
+  function resolveLiveHttpModule(options = {}) {
+    if (options.http) return options.http;
+    if (options.http !== false) {
+      const nativeHttp = safeNodeRequire("http");
+      if (nativeHttp) return nativeHttp;
+    }
+    const netModule = options.net || safeNodeRequire("net");
+    return netModule ? createNetHttpServerModule(netModule) : null;
+  }
   function createLiveSyncServer(options = {}) {
-    const httpModule = options.http || safeNodeRequire("http");
+    const httpModule = resolveLiveHttpModule(options);
     const fsModule = options.fs || safeNodeRequire("fs");
     const pathModule = options.path || safeNodeRequire("path");
     const cryptoModule = options.crypto || safeNodeRequire("crypto");
-    if (!httpModule || !fsModule || !pathModule)
+    if (!fsModule)
+      throw Error(
+        "本机同步服务需要文件访问权限，请在 Blockbench 权限弹窗中选择允许后重试",
+      );
+    if (!httpModule)
+      throw Error(
+        "本机同步服务需要网络访问权限，请在 Blockbench 权限弹窗中选择允许后重试",
+      );
+    if (!pathModule)
       throw Error("本机同步服务需要 Blockbench 桌面版的 Node 环境");
     const host = options.host || "127.0.0.1";
     const clock = options.now || (() => Date.now());
@@ -3587,7 +3959,11 @@
           : null,
       isDesktop =
         typeof options.isDesktop === "function" ? options.isDesktop : () => true,
-      server = options.server || null,
+      configuredServer = options.server || null,
+      getServer =
+        typeof options.getServer === "function"
+          ? options.getServer
+          : () => configuredServer,
       getFs =
         typeof options.getFs === "function"
           ? options.getFs
@@ -3599,10 +3975,18 @@
     const listeners = new Set(),
       runtimes = new Map(),
       meta = new Map();
-    let lastActiveId = server ? server.activeConnectionId || null : null,
+    let boundServer = null,
+      lastActiveId = null,
       notifying = false,
       disposed = false,
       unsubscribeServer = null;
+    const currentServer = () => {
+      try {
+        return getServer() || null;
+      } catch {
+        return null;
+      }
+    };
     const keyOf = (project, index) => {
       if (!project) return `index:${index}`;
       if (project.uuid != null && project.uuid !== "") return `uuid:${project.uuid}`;
@@ -3624,7 +4008,32 @@
         notifying = false;
       }
     }
+    function bindServer() {
+      if (disposed) return null;
+      const server = currentServer();
+      if (server === boundServer) return server;
+      const previous = boundServer;
+      if (unsubscribeServer) {
+        try {
+          unsubscribeServer();
+        } catch {}
+        unsubscribeServer = null;
+      }
+      boundServer = server;
+      lastActiveId = server ? server.activeConnectionId || null : null;
+      if (server && typeof server.subscribe === "function") {
+        unsubscribeServer = server.subscribe(() => {
+          if (syncActive()) emit();
+        });
+      }
+      if (previous !== server) {
+        for (const [key, runtime] of runtimes)
+          runtimes.set(key, applySyncEvent(runtime, { type: "target-changed" }));
+      }
+      return server;
+    }
     function syncActive() {
+      const server = bindServer();
       if (!server) return false;
       const active = server.activeConnectionId || null;
       if (active === lastActiveId) return false;
@@ -3632,11 +4041,6 @@
       for (const [key, runtime] of runtimes)
         runtimes.set(key, applySyncEvent(runtime, { type: "target-changed" }));
       return true;
-    }
-    if (server && typeof server.subscribe === "function") {
-      unsubscribeServer = server.subscribe(() => {
-        if (syncActive()) emit();
-      });
     }
     function refreshState() {
       const projects = getProjects() || [];
@@ -3684,6 +4088,7 @@
       return { projects, entries };
     }
     function buildView() {
+      const server = bindServer();
       const { projects, entries } = refreshState();
       return {
         projects: projects.map((project, index) => ({
@@ -3712,6 +4117,7 @@
       if (!mapping.resource) throw Error("无法计算工程资源 ID");
     }
     function requireActiveTarget() {
+      const server = bindServer();
       if (!server || !server.listening)
         throw Error("本机同步服务未启动：请检查插件端口设置与端口占用情况");
       const target = server.getActiveConnection();
@@ -3750,13 +4156,29 @@
       return model;
     }
     function assertTargetStillSafe(target) {
-      const current = server.getActiveConnection();
+      const server = currentServer();
+      const current = server && server.getActiveConnection();
       if (!current || current.connectionId !== target.connectionId)
         throw Error("目标客户端已变化，请重新同步");
       const fsModule = getFs();
       let real;
       try {
-        real = fsModule.realpathSync(target.packDir);
+        if (!fsModule) throw Error("missing fs");
+        if (typeof fsModule.realpathSync === "function")
+          real = fsModule.realpathSync(target.packDir);
+        else {
+          const pathModule = getPath();
+          if (
+            livePathHasSymlink(
+              fsModule,
+              pathModule,
+              target.gameDir,
+              target.packDir,
+            )
+          )
+            throw Error("symlink");
+          real = liveRealpath(fsModule, pathModule, target.packDir);
+        }
       } catch {
         throw Error("目标资源包目录不可访问：请确认游戏已创建 resourcepacks/lattice_live 后重新连接");
       }
@@ -3775,8 +4197,13 @@
         { directory: target.realPackDir, resource: mapping.resource },
         model,
       );
-      if (server.pushPublish)
-        server.pushPublish(target.connectionId, mapping.resource, published.generation);
+      const activeServer = currentServer();
+      if (activeServer && activeServer.pushPublish)
+        activeServer.pushPublish(
+          target.connectionId,
+          mapping.resource,
+          published.generation,
+        );
       return { ...published, connectionId: target.connectionId };
     }
     function setAuto(project, value) {
@@ -3955,7 +4382,8 @@
         try {
           validateProjectForSync(target.project, target.mapping);
           const model = readProjectModel(target.project);
-          const current = server.getActiveConnection();
+          const activeServer = currentServer();
+          const current = activeServer && activeServer.getActiveConnection();
           if (!current || current.connectionId !== activeTarget.connectionId)
             throw Error("目标客户端已变化，请重新同步");
           prepared.push({ ...target, model });
@@ -4074,8 +4502,9 @@
         }
         runtimes.set(item.key, runtime);
       }
-      if (lastSuccess && server.pushPublish)
-        server.pushPublish(
+      const activeServer = currentServer();
+      if (lastSuccess && activeServer && activeServer.pushPublish)
+        activeServer.pushPublish(
           activeTarget.connectionId,
           lastSuccess.resource,
           lastSuccess.generation,
@@ -4104,6 +4533,7 @@
       disposed = true;
       if (unsubscribeServer) unsubscribeServer();
       unsubscribeServer = null;
+      boundServer = null;
       listeners.clear();
       runtimes.clear();
       meta.clear();
@@ -4123,7 +4553,7 @@
       },
       dispose,
       get server() {
-        return server;
+        return currentServer();
       },
       isAuto(project) {
         const projects = getProjects() || [];
@@ -4134,6 +4564,8 @@
       },
     };
   }
+  const LATTICE_SPOT_ANGLE_MAX = 89;
+  const LATTICE_FORM_PATCH = Symbol("latticeFormPatch");
   const api = {
     validate,
     applyComponentBatch,
@@ -4141,6 +4573,7 @@
     writeLivePackEx,
     writeLivePackBatchEx,
     resolveProjectResource,
+    parseLiveResource,
     normalizeLiveGameId,
     resolveProjectResources,
     createSyncRuntime,
@@ -4162,6 +4595,17 @@
     boneHandleProfile,
     lightTint,
     lightPreviewShape,
+    lightWireframePositions,
+    latticeLightFormValues,
+    latticeEmitterFormValues,
+    applyLatticeLightForm,
+    applyLatticeLightPatch,
+    applyLatticeEmitterForm,
+    applyLatticeEmitterPatch,
+    mergeLatticeLightProperty,
+    mergeLatticeEmitterProperty,
+    LATTICE_FORM_PATCH,
+    lightWireframeSignature,
     createIkAsset, appendIkChain, removeIkChain, appendIkChainLink, removeIkChainLink,
     appendIkTarget, removeIkTarget, ikContextMenu, ikAddMenuItems, IK_MAX_HINGES,
     collectIkChain, roleBindings, validateIk, captureIk, hydrateIk,
@@ -4180,6 +4624,234 @@
     projectSphericalAngles, sphericalLocalRotation, extractSphericalAngles,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
+  // Lights and emitters are edited in Blockbench's native "Element" panel:
+  // each registered Locator property hosts a nested native InputForm via a
+  // custom FormElement type. No bespoke dialogs or custom styling.
+  const LIGHT_KNOWN_FIELDS = new Set([
+    "enabled", "type", "color", "intensity", "range", "width", "height",
+    "two_sided", "inner_angle", "outer_angle", "shadows", "density",
+    "anisotropy", "temperature", "use_temperature",
+  ]);
+  const LIGHT_TYPE_FIELDS = {
+    point: new Set(["enabled", "type", "color", "intensity", "range"]),
+    area: new Set(["enabled", "type", "color", "intensity", "range", "width", "height", "two_sided"]),
+    volumetric: new Set(["enabled", "type", "color", "intensity", "range", "density", "anisotropy"]),
+    spot: new Set(["enabled", "type", "color", "intensity", "range", "inner_angle", "outer_angle", "shadows", "density", "anisotropy"]),
+  };
+  function formColorValue(value, fallback) {
+    if (value && typeof value === "object" && typeof value.toHexString === "function")
+      return value.toHexString();
+    if (typeof value === "string" && value) return value;
+    return fallback;
+  }
+  function latticeLightFormValues(light = {}) {
+    return {
+      enabled: light.enabled !== false,
+      type: light.type ?? "point",
+      color: light.color ?? "#ffffff",
+      use_temperature: light.temperature !== undefined,
+      temperature: light.temperature ?? 6500,
+      intensity: light.intensity ?? 4,
+      range: light.range ?? 256,
+      width: light.width ?? 16,
+      height: light.height ?? 16,
+      two_sided: !!light.two_sided,
+      inner_angle: light.inner_angle ?? 15,
+      outer_angle: light.outer_angle ?? 25,
+      shadows: light.shadows !== false,
+      density: light.density ?? 0.08,
+      anisotropy: light.anisotropy ?? 0,
+    };
+  }
+  // Form results are recognizable by the form-only `use_temperature` key;
+  // stored/undo objects never carry it.
+  function clampSpotAngle(value, min, max, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, number));
+  }
+  function applyLatticeLightForm(current, form) {
+    const type = form.type ?? "point",
+      allowed = LIGHT_TYPE_FIELDS[type] || LIGHT_TYPE_FIELDS.point,
+      next = {};
+    for (const key of Object.keys(current))
+      if (!LIGHT_KNOWN_FIELDS.has(key) || allowed.has(key)) next[key] = current[key];
+    next.enabled = form.enabled !== false;
+    next.type = type;
+    next.color = formColorValue(form.color, "#ffffff");
+    if (allowed.has("intensity")) next.intensity = form.intensity;
+    if (allowed.has("range")) next.range = form.range;
+    if (allowed.has("width")) next.width = form.width;
+    if (allowed.has("height")) next.height = form.height;
+    if (allowed.has("two_sided")) next.two_sided = !!form.two_sided;
+    if (allowed.has("outer_angle")) {
+      const outer = clampSpotAngle(
+        form.outer_angle,
+        0.001,
+        LATTICE_SPOT_ANGLE_MAX,
+        25,
+      );
+      next.outer_angle = outer;
+      if (allowed.has("inner_angle"))
+        next.inner_angle = clampSpotAngle(form.inner_angle, 0, outer, 15);
+    } else if (allowed.has("inner_angle")) {
+      next.inner_angle = clampSpotAngle(form.inner_angle, 0, LATTICE_SPOT_ANGLE_MAX, 15);
+    }
+    if (allowed.has("shadows")) next.shadows = !!form.shadows;
+    if (allowed.has("density")) next.density = form.density;
+    if (allowed.has("anisotropy")) next.anisotropy = form.anisotropy;
+    if (form.use_temperature) next.temperature = form.temperature;
+    return next;
+  }
+  // Apply only the form keys the user actually changed, relative to each
+  // element's own stored object. This keeps other fields of every selected
+  // element intact during native multi-selection editing.
+  function applyLatticeLightPatch(current, patch) {
+    const base =
+      current && typeof current === "object" && !Array.isArray(current)
+        ? current
+        : {};
+    const form = latticeLightFormValues(base);
+    if (patch && typeof patch === "object") {
+      if ("use_temperature" in patch)
+        form.use_temperature = !!patch.use_temperature;
+      if ("temperature" in patch) {
+        form.temperature = patch.temperature;
+        if (patch.use_temperature !== false) form.use_temperature = true;
+      }
+      for (const key of Object.keys(patch)) {
+        if (key === "use_temperature" || key === "temperature") continue;
+        if (key in form) form[key] = patch[key];
+      }
+    }
+    return applyLatticeLightForm(base, form);
+  }
+  function mergeLatticeLightProperty(instance, data) {
+    const incoming = data?.lattice_light;
+    if (incoming == undefined) return;
+    const formPatch = !!(
+      incoming &&
+      typeof incoming === "object" &&
+      incoming[LATTICE_FORM_PATCH]
+    );
+    const legacyForm =
+      !formPatch &&
+      incoming &&
+      typeof incoming === "object" &&
+      "use_temperature" in incoming;
+    if (formPatch || legacyForm) {
+      if (formPatch && Object.keys(incoming).length === 0) return;
+      // Form edits only update elements that are already lights. A plain
+      // Locator selected alongside a light must not become a light.
+      if (!isLatticeLightNode(instance)) return;
+      instance.lattice_light = formPatch
+        ? applyLatticeLightPatch(instance.lattice_light || {}, incoming)
+        : applyLatticeLightForm(instance.lattice_light || {}, incoming);
+      return;
+    }
+    instance.lattice_light = clone(incoming);
+  }
+  function latticeEmitterFormValues(emitter = {}) {
+    const p = emitter.particle || {};
+    return {
+      enabled: emitter.enabled !== false,
+      rate: emitter.rate ?? 20,
+      max_particles: emitter.max_particles ?? 256,
+      space: emitter.space ?? "world",
+      texture: p.texture ?? "",
+      lifetime: p.lifetime ?? 1,
+      speed: p.speed ?? 8,
+      spread: p.spread ?? 15,
+      size: p.size ?? 1,
+      color: p.color ?? "#ff8844",
+      gravity: p.gravity ?? [0, 0, 0],
+    };
+  }
+  // Form results are recognizable by the flat `lifetime` key; stored objects
+  // keep particle fields nested under `particle`.
+  function applyLatticeEmitterForm(current, form) {
+    const particle = { ...(current.particle || {}) };
+    particle.texture = form.texture ?? "";
+    particle.lifetime = form.lifetime;
+    particle.speed = form.speed;
+    particle.spread = form.spread;
+    particle.size = form.size;
+    particle.color = formColorValue(form.color, "#ff8844");
+    particle.gravity = form.gravity instanceof Array ? form.gravity.slice() : [0, 0, 0];
+    return {
+      ...current,
+      enabled: form.enabled !== false,
+      rate: form.rate,
+      max_particles: form.max_particles,
+      space: form.space ?? "world",
+      particle,
+    };
+  }
+  function applyLatticeEmitterPatch(current, patch) {
+    const base =
+      current && typeof current === "object" && !Array.isArray(current)
+        ? current
+        : {};
+    const form = latticeEmitterFormValues(base);
+    if (patch && typeof patch === "object") {
+      for (const key of Object.keys(patch))
+        if (key in form) form[key] = patch[key];
+    }
+    return applyLatticeEmitterForm(base, form);
+  }
+  function mergeLatticeEmitterProperty(instance, data) {
+    const incoming = data?.lattice_emitter;
+    if (incoming == undefined) return;
+    const formPatch = !!(
+      incoming &&
+      typeof incoming === "object" &&
+      incoming[LATTICE_FORM_PATCH]
+    );
+    const legacyForm =
+      !formPatch &&
+      incoming &&
+      typeof incoming === "object" &&
+      "lifetime" in incoming;
+    if (formPatch || legacyForm) {
+      if (formPatch && Object.keys(incoming).length === 0) return;
+      if (!isLatticeEmitterNode(instance)) return;
+      instance.lattice_emitter = formPatch
+        ? applyLatticeEmitterPatch(instance.lattice_emitter || {}, incoming)
+        : applyLatticeEmitterForm(instance.lattice_emitter || {}, incoming);
+      return;
+    }
+    instance.lattice_emitter = clone(incoming);
+  }
+  function isLatticeLightNode(node) {
+    const light = node && node.lattice_light;
+    return (
+      !!light &&
+      typeof light === "object" &&
+      (light.type !== undefined || Object.keys(light).length > 0)
+    );
+  }
+  function isLatticeEmitterNode(node) {
+    return !!(node && node.lattice_emitter && node.lattice_emitter.particle);
+  }
+  // Called with the node instance on merge/copy (always allow) and without
+  // arguments from the native element panel condition (gate on selection).
+  function latticeLightPanelCondition(ctx) {
+    if (ctx !== undefined && ctx !== null) return true;
+    return !!(
+      typeof Locator !== "undefined" &&
+      Locator.selected &&
+      Locator.selected.some(isLatticeLightNode)
+    );
+  }
+  function latticeEmitterPanelCondition(ctx) {
+    if (ctx !== undefined && ctx !== null) return true;
+    return !!(
+      typeof Locator !== "undefined" &&
+      Locator.selected &&
+      Locator.selected.some(isLatticeEmitterNode)
+    );
+  }
+
   if (typeof Plugin === "undefined") return;
   let actions = [],
     properties = [],
@@ -4427,9 +5099,6 @@
       attachExtension(event.model, data, "bedrock");
     } else attachExtension(event.model, data, kind);
   }
-  function editIk() {
-    enterConfigMode("ik");
-  }
   function editPhysics() {
     enterConfigMode("physics");
   }
@@ -4442,8 +5111,7 @@
     drag = null;
   const stashedTabBodies = new Map();
   const modes = [],
-    configDisposers = [],
-    syncConfigs = new WeakMap();
+    configDisposers = [];
   const LIVE_PORT_STORAGE_KEY = "lattice_live:port";
   let liveSession = null,
     liveServer = null,
@@ -4464,7 +5132,7 @@
   let panelState = { values: {}, fields: {}, bones: [] },
     selectionKey = "";
   const inConfigMode = () =>
-    !!Project && /^kasuga_(ik|physics)_mode$/.test(Modes.id);
+    !!Project && /^lattice_(ik|physics)_mode$/.test(Modes.id);
   const selectedBones = () =>
     (Group.multi_selected || []).filter((g) => !g.locked && g.export !== false);
   const configFields = {
@@ -4535,7 +5203,7 @@
     try {
       fn();
     } catch (error) {
-      const status = configPanel?.node?.querySelector?.(".kasuga-status");
+      const status = configPanel?.node?.querySelector?.(".lattice-status");
       if (status) status.textContent = error.message;
       else if (configPanel && livePanelParts) {
         livePortMessage = String((error && error.message) || error);
@@ -4580,7 +5248,7 @@
   const ikTreeState = new WeakMap();
   function createLibIk(existing = Project.lattice_metadata?.ik) {
     const project = Project, selected = selectedBones()[0];
-    const dialog = new Dialog("kasuga_lib_ik_create", {
+    const dialog = new Dialog("lattice_lib_ik_create", {
       title: "新建 lib IK · HINGE 链 + 独立 tip",
       form: {
         id: { label: "链 id", type: "text", value: uniqueIkName("arm", new Set(existing?.asset.chains.map(c => c.id))) },
@@ -4671,7 +5339,7 @@
     };
   }
   function mountCoordinateToolbar(parent, label, get, change, options = {}) {
-    const id = "kasuga_coordinate_" + ++coordinateSerial;
+    const id = "lattice_coordinate_" + ++coordinateSerial;
     const panel = configPanel || options.panel;
     if (!panel) throw Error("Lattice coordinate toolbar requires a Panel");
     const transaction = options.transaction || {
@@ -4685,7 +5353,7 @@
         node = slider.node;
       slider.disabled = disabled;
       if (!node) return;
-      const className = "kasuga-ik-coordinate-disabled";
+      const className = "lattice-ik-coordinate-disabled";
       if (node.classList) node.classList[disabled ? "add" : "remove"](className);
       else if (typeof node.className === "string") {
         const names = new Set(node.className.split(/\s+/).filter(Boolean));
@@ -4796,7 +5464,7 @@
   }
   function nativeVectorInput(parent, label, value, change, options = {}) {
     const node = element("div"),
-      id = "kasuga-coordinate-row-" + ++coordinateSerial;
+      id = "lattice-coordinate-row-" + ++coordinateSerial;
     node.dataset.coordinateRow = id;
     parent.append(node);
     let values = value.slice();
@@ -4897,7 +5565,7 @@
   // BarItem descriptions resolve through tl() with an empty default, so the host
   // tooltip text must be registered instead of passed as a literal.
   const IK_BAR_STRINGS = {
-    "kasuga_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
+    "lattice_ik_add.desc": "从元素类型列表中添加 IK 链或 IK 目标",
   };
   const libIkAddState = { handlers: null, chainId: undefined, hinges: 0 };
   function ikAddStructure() {
@@ -4913,10 +5581,10 @@
   function createLibIkBar() {
     Language?.addTranslations?.("en", IK_BAR_STRINGS);
     // Same first-available-item rule as the outliner's add_element action.
-    const action = new Action("kasuga_ik_add", {
+    const action = new Action("lattice_ik_add", {
       name: "添加",
       icon: "add_2",
-      description: "kasuga_ik_add.desc",
+      description: "lattice_ik_add.desc",
       side_menu: new Menu(ikAddStructure),
       click() {
         for (const item of ikAddStructure()) {
@@ -4925,7 +5593,7 @@
         }
       },
     });
-    const toolbar = new Toolbar({ id: "kasuga_ik_add", children: [action] });
+    const toolbar = new Toolbar({ id: "lattice_ik_add", children: [action] });
     return { action, toolbar };
   }
   function disposeLibIkBar() {
@@ -4946,7 +5614,7 @@
   // Panel.addToolbar positions a toolbar after an anchor node, keeping it inside
   // this panel section instead of the panel's own subtree.
   function mountLibIkBar(host) {
-    const placeholder = host?.querySelector?.(".kasuga-ik-toolbar");
+    const placeholder = host?.querySelector?.(".lattice-ik-toolbar");
     if (!placeholder || !configPanel) return;
     const bar = (libIkBar ||= createLibIkBar()),
       anchorId = bar.toolbar.id + "_anchor",
@@ -4982,7 +5650,7 @@
   }
   function scrollIkNodeIntoView(key) {
     if (!key || typeof document === "undefined" || !document.getElementById) return false;
-    const node = document.getElementById("kasuga-ik-" + key);
+    const node = document.getElementById("lattice-ik-" + key);
     if (!node || typeof node.scrollIntoView !== "function") return false;
     node.scrollIntoView({ block: "nearest" });
     return true;
@@ -5035,6 +5703,138 @@
         else child.material?.dispose?.();
       });
       ikArrowOverlay = null;
+    }
+  }
+  // Always-on light range wireframes: pure line geometry (no faces), parented
+  // to the light locator's preview mesh so transforms and visibility follow it.
+  const LIGHT_WIREFRAME_COLOR = 0xff9d2e;
+  const lightWireframes = new Map();
+  function lightWireframeSignature(light) {
+    const l = light || {};
+    return [l.type ?? "point", l.range ?? 256, l.width ?? 16, l.height ?? 16,
+      l.inner_angle ?? 15, l.outer_angle ?? 25].join("|");
+  }
+  function lightWireframeCircle(positions, radius, center, plane, segments = 32) {
+    const [cx, cy, cz] = center;
+    const previous = [];
+    for (let i = 0; i <= segments; i++) {
+      const angle = (i % segments) / segments * Math.PI * 2;
+      const cos = Math.cos(angle) * radius,
+        sin = Math.sin(angle) * radius;
+      const point = plane === "z" ? [cx + cos, cy + sin, cz]
+        : plane === "x" ? [cx, cy + cos, cz + sin]
+        : [cx + cos, cy, cz + sin];
+      if (previous.length) positions.push(...previous, ...point);
+      previous.length = 0;
+      previous.push(...point);
+    }
+  }
+  function lightWireframePositions(light = {}) {
+    const positions = [],
+      type = light.type ?? "point",
+      range = Math.max(0.001, light.range ?? 256);
+    const ray = (from) => positions.push(0, 0, 0, ...from);
+    if (type === "spot") {
+      const outerAngle = clampSpotAngle(
+          light.outer_angle ?? 25,
+          0.001,
+          LATTICE_SPOT_ANGLE_MAX,
+          25,
+        ),
+        innerAngle = clampSpotAngle(
+          light.inner_angle ?? 15,
+          0,
+          outerAngle,
+          15,
+        ),
+        toRadians = (degrees) => Math.max(0.0001, degrees) * Math.PI / 180,
+        outerRadius = Math.max(0.001, range * Math.tan(toRadians(outerAngle))),
+        innerRadius = Math.max(0.001, range * Math.tan(toRadians(innerAngle)));
+      lightWireframeCircle(positions, outerRadius, [0, 0, range], "z");
+      for (let i = 0; i < 8; i++) {
+        const angle = i / 8 * Math.PI * 2;
+        ray([Math.cos(angle) * outerRadius, Math.sin(angle) * outerRadius, range]);
+      }
+      if (innerAngle > 0) {
+        lightWireframeCircle(positions, innerRadius, [0, 0, range], "z", 24);
+        for (let i = 0; i < 4; i++) {
+          const angle = i / 4 * Math.PI * 2;
+          ray([Math.cos(angle) * innerRadius, Math.sin(angle) * innerRadius, range]);
+        }
+      }
+    } else if (type === "area") {
+      const width = Math.max(0.001, light.width ?? 16) / 2,
+        height = Math.max(0.001, light.height ?? 16) / 2;
+      for (const z of [0, range]) {
+        positions.push(-width, -height, z, width, -height, z,
+          width, -height, z, width, height, z,
+          width, height, z, -width, height, z,
+          -width, height, z, -width, -height, z);
+      }
+      for (const [x, y] of [[-width, -height], [width, -height], [width, height], [-width, height]])
+        positions.push(x, y, 0, x, y, range);
+    } else {
+      // point / volumetric: influence sphere as three orthogonal circles
+      for (const plane of ["x", "y", "z"])
+        lightWireframeCircle(positions, range, [0, 0, 0], plane, 40);
+    }
+    return positions;
+  }
+  function disposeLightWireframeEntry(entry) {
+    entry.object?.parent?.remove?.(entry.object);
+    entry.geometry?.dispose?.();
+    entry.material?.dispose?.();
+  }
+  function clearLightWireframes() {
+    for (const entry of lightWireframes.values()) disposeLightWireframeEntry(entry);
+    lightWireframes.clear();
+  }
+  function updateLightWireframes() {
+    if (typeof THREE === "undefined" || typeof Canvas === "undefined" ||
+        !Canvas.scene || !Project) {
+      if (lightWireframes.size) clearLightWireframes();
+      return;
+    }
+    const alive = new Set();
+    for (const node of locatorList()) {
+      if (!isLatticeLightNode(node)) continue;
+      const mesh = node.mesh || Project.nodes_3d[node.uuid];
+      if (!mesh) continue;
+      alive.add(node.uuid);
+      const signature = lightWireframeSignature(node.lattice_light);
+      let entry = lightWireframes.get(node.uuid);
+      if (entry && (entry.signature !== signature || entry.object.parent !== mesh)) {
+        disposeLightWireframeEntry(entry);
+        entry = null;
+      }
+      if (!entry) {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute(
+          "position",
+          new THREE.Float32BufferAttribute(lightWireframePositions(node.lattice_light), 3),
+        );
+        const material = new THREE.LineBasicMaterial({
+          color: LIGHT_WIREFRAME_COLOR,
+          transparent: true,
+          opacity: 0.85,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const object = new THREE.LineSegments(geometry, material);
+        object.name = "Lattice light wireframe: " + node.uuid;
+        object.no_export = true;
+        object.renderOrder = 999;
+        mesh.add(object);
+        entry = {signature, object, geometry, material, mesh};
+        lightWireframes.set(node.uuid, entry);
+      }
+      entry.object.visible = node.visibility !== false;
+    }
+    for (const [uuid, entry] of [...lightWireframes]) {
+      if (!alive.has(uuid)) {
+        disposeLightWireframeEntry(entry);
+        lightWireframes.delete(uuid);
+      }
     }
   }
   function ikSelectedGizmoJoints(currentState) {
@@ -5372,7 +6172,7 @@
               rule.selectorText,
             )
           )
-            rules.push(rule.cssText.replaceAll("#cubes_list", ".kasuga-ik-tree"));
+            rules.push(rule.cssText.replaceAll("#cubes_list", ".lattice-ik-tree"));
           if (rule.styleSheet) walk(rule.styleSheet);
           else if (rule.cssRules?.length) walk(rule);
         }
@@ -5409,7 +6209,7 @@
           return h(
             "li",
             {
-              class: "kasuga-ik-fields",
+              class: "lattice-ik-fields",
               style: { "--indentation": this.depth },
             },
             node.fields,
@@ -5418,11 +6218,11 @@
           header = tree.children.find((v) => v.tag === "div");
         // Retain the native renderer; change only the asset-specific icon/name/summary.
         if (node.chainId !== undefined) {
-          tree.data.class = [tree.data.class, "kasuga-ik-chain"];
+          tree.data.class = [tree.data.class, "lattice-ik-chain"];
           tree.data.attrs["data-chain"] = node.chainId;
           const childList = tree.children.find((v) => v.tag === "ul");
           if (childList)
-            childList.data = { ...childList.data, class: "kasuga-ik-children" };
+            childList.data = { ...childList.data, class: "lattice-ik-children" };
           const iconIndex = header.children.findIndex(
             (v) => v.componentOptions?.tag === "dynamic-icon",
           );
@@ -5618,7 +6418,7 @@
         },
         renameRole(role) {
           const previous = renamed.get(role) ?? role;
-          new Dialog("kasuga_ik_rename_role", {
+          new Dialog("lattice_ik_rename_role", {
             title: "重命名 role",
             form: {
               role: {
@@ -5632,7 +6432,7 @@
           }).show();
         },
         renameTargetId(target) {
-          new Dialog("kasuga_ik_rename_target", {
+          new Dialog("lattice_ik_rename_target", {
             title: "重命名目标 id",
             form: {
               id: {
@@ -5801,7 +6601,7 @@
             label,
           );
         const numeric = (label, value, fn, step = 1, disabled = false) => {
-          const id = "kasuga-ik-native-" + ++ikInputSerial;
+          const id = "lattice-ik-native-" + ++ikInputSerial;
           return h("numeric-input", {
             props: { value, min: -Infinity, max: Infinity, step },
             attrs: {
@@ -5813,11 +6613,11 @@
           });
         };
         const field = (label, value, fn, options, title, disabled = false, ariaLabel = label) => {
-          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const id = "lattice-ik-field-" + ++ikInputSerial;
           const labelNode = h(
             "label",
             {
-              class: "kasuga-label",
+              class: "lattice-label",
               attrs: { for: id, ...(title ? { title } : {}) },
             },
             label,
@@ -5855,7 +6655,7 @@
             });
           return h(
             "div",
-            { class: "kasuga-field" + (disabled ? " is-disabled" : "") },
+            { class: "lattice-field" + (disabled ? " is-disabled" : "") },
             typeof value === "boolean" ? [input, labelNode] : [labelNode, input],
           );
         };
@@ -5874,9 +6674,9 @@
           );
         // Checkbox whose mutation runs through act() so capture failures surface as status.
         const actionField = (label, value, fn, title, ariaLabel = label) => {
-          const id = "kasuga-ik-field-" + ++ikInputSerial;
+          const id = "lattice-ik-field-" + ++ikInputSerial;
           const labelNode = h("label", {
-            class: "kasuga-label",
+            class: "lattice-label",
             attrs: { for: id, ...(title ? { title } : {}) },
           }, label);
           const input = h("input", {
@@ -5887,13 +6687,13 @@
                 this.act(() => this.changed(() => fn(!!(event || { target: input }).target.checked))),
             },
           });
-          return h("div", { class: "kasuga-field" }, [input, labelNode]);
+          return h("div", { class: "lattice-field" }, [input, labelNode]);
         };
         const treeNode = (key, label, symbol, children, set) => ({
-          uuid: "kasuga-ik-" + key,
+          uuid: "lattice-ik-" + key,
           name: label,
           icon: symbol,
-          type: "kasuga_ik",
+          type: "lattice_ik",
           children,
           buttons: [],
           color: -1,
@@ -5920,7 +6720,7 @@
             key,
             label,
             symbol,
-            [{ uuid: "kasuga-fields-" + key, fields }],
+            [{ uuid: "lattice-fields-" + key, fields }],
             state.rows,
           );
         // Native Menu entries: icon, name and the host tooltip from description.
@@ -6027,7 +6827,7 @@
                 t.id = value;
               }),
               ...[IK_MASK.slice(0, 3), IK_MASK.slice(3)].map((keys) =>
-                h("div", { class: "kasuga-row kasuga-mask-toggles" }, keys.map((k) =>
+                h("div", { class: "lattice-row lattice-mask-toggles" }, keys.map((k) =>
                   field("mask." + k, t.mask[k], (value) => {
                     t.mask[k] = value;
                   }),
@@ -6056,7 +6856,7 @@
                 },
                 "°（XYZ）",
               ),
-              h("div", { class: "kasuga-row kasuga-constant-toggles" }, [
+              h("div", { class: "lattice-row lattice-constant-toggles" }, [
                 actionField("X 读常量", t.constant_channels?.px, toggleConstant("px"),
                   "开启后 X 使用 constant_pose，不再跟随目标 Group。", "X 轴读常量"),
                 actionField("Y 读常量", t.constant_channels?.py, toggleConstant("py"),
@@ -6127,7 +6927,7 @@
           const chainIcon = h(
             "svg",
             {
-              class: "kasuga-chain-icon",
+              class: "lattice-chain-icon",
               attrs: { viewBox: "0 0 24 24", "aria-hidden": "true" },
             },
             [
@@ -6191,11 +6991,11 @@
               const unsupportedTitle = "FREE 平移未支持（translation）";
               jointFields.push(
                 h("div", {
-                  class: "kasuga-field",
+                  class: "lattice-field",
                   attrs: { "data-unsupported": "translation" },
                 }, [
-                  h("label", { class: "kasuga-label", attrs: { title: unsupportedTitle } }, "translation"),
-                  h("span", { class: "kasuga-dof-flag", attrs: { title: unsupportedTitle } }, "未支持"),
+                  h("label", { class: "lattice-label", attrs: { title: unsupportedTitle } }, "translation"),
+                  h("span", { class: "lattice-dof-flag", attrs: { title: unsupportedTitle } }, "未支持"),
                 ]),
               );
             }
@@ -6213,7 +7013,7 @@
               const fixedTitle = "FIXED 全 LOCKED，不参与求解";
               jointFields.push(
                 h("div", {
-                  class: "kasuga-field",
+                  class: "lattice-field",
                   attrs: { "data-warning": "ik-fixed" },
                 }, [
                   h("i", {
@@ -6595,7 +7395,7 @@
         const list = h(
           "ul",
           {
-            class: "kasuga-ik-tree",
+            class: "lattice-ik-tree",
             attrs: { "aria-label": "IK 链" },
             style: {
               "--indentation-offset": "16px",
@@ -6605,8 +7405,8 @@
           rows,
         );
         if (!draft)
-          return h("section", { class: "kasuga-lib-ik" }, [
-            h("div", { class: "kasuga-ik-toolbar" }),
+          return h("section", { class: "lattice-lib-ik" }, [
+            h("div", { class: "lattice-ik-toolbar" }),
             list,
           ]);
         const form = h(
@@ -6632,7 +7432,7 @@
               "p",
               {
                 ref: "status",
-                class: "kasuga-status",
+                class: "lattice-status",
                 attrs: { tabindex: -1, role: "status" },
               },
               this.status,
@@ -6645,11 +7445,10 @@
             buttonNode("放弃修改", () => refreshConfig(true), "reset-lib-ik"),
           ],
         );
-        return h("section", { class: "kasuga-lib-ik" }, [
-          h("div", { class: "kasuga-ik-toolbar" }),
+        return h("section", { class: "lattice-lib-ik" }, [
+          h("div", { class: "lattice-ik-toolbar" }),
           form,
-          h("div", { class: "kasuga-row" }, [
-            buttonNode("自动同步设置", configureSync),
+          h("div", { class: "lattice-row" }, [
             buttonNode("立即同步", () => {
               const result = manualSyncProject(Project);
               if (!result.ok) throw Error(result.error || "同步失败");
@@ -6708,7 +7507,7 @@
   }
   function createLibIkPreviewRow() {
     const input = element("input", {
-      id: "kasuga-lib-ik-preview",
+      id: "lattice-lib-ik-preview",
       type: "checkbox",
       className: "focusable_input toggle_switch",
     });
@@ -6720,9 +7519,9 @@
       } finally { syncLibIkPreviewRow(); }
     });
     libIkPreviewInput = input;
-    const row = element("div", { className: "kasuga-lib-ik-preview" });
+    const row = element("div", { className: "lattice-lib-ik-preview" });
     row.append(
-      element("label", { htmlFor: "kasuga-lib-ik-preview" }, "IK 预览"),
+      element("label", { htmlFor: "lattice-lib-ik-preview" }, "IK 预览"),
       input,
     );
     return row;
@@ -6763,12 +7562,12 @@
     for (const node of panelTabShell.tabs.children || []) {
       if (!node || !node.dataset || !node.dataset.tab) continue;
       const active = node.dataset.tab === panelTab;
-      node.className = "kasuga-tab" + (active ? " is-active" : "");
+      node.className = "lattice-tab" + (active ? " is-active" : "");
       node.setAttribute("aria-selected", active ? "true" : "false");
     }
   }
   function buildPanelTabs() {
-    const tabs = element("div", { className: "kasuga-row kasuga-tabs" });
+    const tabs = element("div", { className: "lattice-row lattice-tabs" });
     tabs.setAttribute("role", "tablist");
     for (const [label, tab, action] of [
       ["IK 配置", "ik", "ik-mode"],
@@ -6776,7 +7575,7 @@
       ["同步设置", "sync", "sync-mode"],
     ]) {
       const tabButton = button(label, () => selectPanelTab(tab), tabs, action);
-      tabButton.className = "kasuga-tab" + (panelTab === tab ? " is-active" : "");
+      tabButton.className = "lattice-tab" + (panelTab === tab ? " is-active" : "");
       tabButton.dataset.tab = tab;
       tabButton.setAttribute("aria-selected", panelTab === tab ? "true" : "false");
       tabButton.setAttribute("role", "tab");
@@ -6787,7 +7586,7 @@
     if (!panelTabShell) return;
     destroyLiveSyncPanel();
     panelTabShell.bodyHost.replaceChildren();
-    const bodyNode = element("div", { className: "kasuga-tab-panel" });
+    const bodyNode = element("div", { className: "lattice-tab-panel" });
     bodyNode.dataset.tab = "sync";
     panelTabShell.bodyHost.append(bodyNode);
     panelTabShell.bodyNode = bodyNode;
@@ -6893,9 +7692,9 @@
     panelNode.replaceChildren();
     const tabs = buildPanelTabs();
     panelNode.append(tabs);
-    const bodyHost = element("div", { className: "kasuga-tab-body" });
+    const bodyHost = element("div", { className: "lattice-tab-body" });
     bodyHost.setAttribute("role", "tabpanel");
-    const bodyNode = element("div", { className: "kasuga-tab-panel" });
+    const bodyNode = element("div", { className: "lattice-tab-panel" });
     bodyNode.dataset.tab = panelTab;
     bodyHost.append(bodyNode);
     panelNode.append(bodyHost);
@@ -6919,19 +7718,19 @@
     }
     const status = element(
       "p",
-      { className: "kasuga-status" },
+      { className: "lattice-status" },
       `已选择 ${bones.length} 根骨骼：${bones.map((b) => b.name).join("、") || "点击水滴骨骼或大纲中的组"}`,
     );
     root.append(status);
     const hint = element(
       "p",
-      { className: "kasuga-hint" },
+      { className: "lattice-hint" },
       bones.length > 1
         ? "修改参数会自动勾选，未修改的值保持各自设置。Ctrl / ⌘ 或 Shift 多选；Esc 取消拾取 / 拖动。"
         : "修改参数后点“应用修改”或“应用并预览”；Esc 取消拾取 / 拖动。",
     );
     root.append(hint);
-    const quick = element("div", { className: "kasuga-row kasuga-quick" });
+    const quick = element("div", { className: "lattice-row lattice-quick" });
     button(
       "一键启用物理",
       () => commitConfig({
@@ -6942,7 +7741,7 @@
       "enable-physics",
     ).disabled = !bones.length || bones.every((b) => b.lattice_components?.physics);
     root.append(quick);
-    const focusLabel = element("label", { className: "kasuga-label" }),
+    const focusLabel = element("label", { className: "lattice-label" }),
       focus = element("input", { type: "checkbox", checked: focusBones });
     focus.dataset.action = "focus-bones";
     focus.onchange = () => {
@@ -6951,7 +7750,7 @@
     };
     focusLabel.append(focus, document.createTextNode(" 只显示所选与关联骨骼"));
     root.append(focusLabel);
-    const tools = element("div", { className: "kasuga-row" });
+    const tools = element("div", { className: "lattice-row" });
     for (const [id, label] of [
       ["translate", "移动"],
       ["rotate", "旋转"],
@@ -6999,9 +7798,9 @@
       const values = bones.map((bone) => currentField(bone, key, fallback)),
         value = values[0] ?? fallback,
         mixed = values.some((v) => JSON.stringify(v) !== JSON.stringify(value)),
-        row = element("div", { className: "kasuga-field" });
+        row = element("div", { className: "lattice-field" });
       row.dataset.field = key;
-      const heading = element("label", { className: "kasuga-label" }),
+      const heading = element("label", { className: "lattice-label" }),
         enabled = element("input", {
           type: "checkbox",
           title: "把此字段应用到所选骨骼",
@@ -7060,7 +7859,7 @@
     }
     root.append(advanced);
     mountPendingCoordinateToolbars(root);
-    const apply = element("div", { className: "kasuga-row kasuga-apply" });
+    const apply = element("div", { className: "lattice-row lattice-apply" });
     button(
       `应用到 ${bones.length} 根骨骼`,
       () => commitConfig(),
@@ -7114,7 +7913,7 @@
     if (!panelState.bones.length) throw Error("先选中要配置的骨骼");
     picking = { field, bones: panelState.bones.slice(), project: Project };
     rebuildEditor();
-    configPanel.node.querySelector(".kasuga-status").textContent =
+    configPanel.node.querySelector(".lattice-status").textContent =
       "请点击选定的骨骼水滴、体块或骨骼树；Esc 取消";
   }
   function acceptBonePick(bone) {
@@ -7134,7 +7933,7 @@
     row.querySelector("select").dispatchEvent(new Event("change"));
     selectBoneSet(bones);
     selectionKey = Project.uuid + ":" + configMode + ":" + bones.join();
-    configPanel.node.querySelector(".kasuga-status").textContent =
+    configPanel.node.querySelector(".lattice-status").textContent =
       `已拾取 ${bone.name}；点击“应用”写入 ${bones.length} 根骨骼`;
     rebuildEditor();
     return true;
@@ -7165,7 +7964,7 @@
     panelTab = mode;
     if (mode === "ik") focusBones = false;
     handleMode = "translate";
-    Modes.options[`kasuga_${mode}_mode`].select();
+    Modes.options[`lattice_${mode}_mode`].select();
     configPanel.folded = false;
     configPanel.update();
     refreshConfig(true);
@@ -7639,7 +8438,9 @@
   function ensureLiveSession() {
     if (!liveSession) {
       liveSession = createLiveSyncSession({
-        server: liveServer,
+        // The service may start later (for example after a denied permission
+        // dialog is retried); read the live reference instead of capturing null.
+        getServer: () => liveServer,
         getProjects: getOpenProjects,
         getGameIdOverride: (project) => liveGameIdOverrides.get(project) || "",
         isDesktop: isDesktopHost,
@@ -7650,10 +8451,12 @@
     }
     return liveSession;
   }
-  function startLiveSyncService() {
-    if (!isDesktopHost()) return;
+  function startLiveSyncService(startPort) {
+    if (!isDesktopHost())
+      return Promise.resolve({ ok: false, message: "自动同步需要 Blockbench 桌面版的本地文件权限" });
+    let started = null;
     if (!liveServer) {
-      const port = liveTempPort ?? readStoredLivePort();
+      const port = startPort ?? liveTempPort ?? readStoredLivePort();
       try {
         liveServer = createLiveSyncServer({
           port,
@@ -7677,19 +8480,31 @@
           }
           requestLivePanelPaint();
         });
-        liveServer
+        started = liveServer
           .start()
           .then((result) => {
             if (result && !result.ok && result.error)
               console.warn("[Lattice live sync]", result.error.message);
+            try {
+              liveSession?.refresh?.();
+            } catch {}
             paintLivePanel();
+            return result;
           })
-          .catch((error) => console.error("[Lattice live sync]", error));
+          .catch((error) => {
+            console.error("[Lattice live sync]", error);
+            return { ok: false, error: { message: String((error && error.message) || error) } };
+          });
       } catch (error) {
         livePortMessage = String((error && error.message) || error);
+        started = Promise.resolve({
+          ok: false,
+          error: { message: livePortMessage },
+        });
       }
     }
     ensureLiveSession();
+    return started;
   }
   function destroyLiveSyncPanel() {
     if (liveClientDialog) {
@@ -7771,31 +8586,59 @@
       return Promise.resolve({ ok: false, message: livePortMessage });
     }
     livePortMessage = null;
-    if (temporary) liveTempPort = checked.port;
-    else {
-      liveTempPort = null;
+    let previousStoredPort = null;
+    try {
+      previousStoredPort = localStorage.getItem(LIVE_PORT_STORAGE_KEY);
+    } catch {}
+    const restoreStoredPort = () => {
+      if (temporary) return;
       try {
-        localStorage.setItem(LIVE_PORT_STORAGE_KEY, String(checked.port));
+        if (previousStoredPort == null)
+          localStorage.removeItem(LIVE_PORT_STORAGE_KEY);
+        else localStorage.setItem(LIVE_PORT_STORAGE_KEY, previousStoredPort);
       } catch {}
+    };
+    if (temporary) liveTempPort = checked.port;
+    else liveTempPort = null;
+    let task;
+    if (!liveServer) {
+      task = startLiveSyncService(checked.port);
+    } else {
+      const server = liveServer;
+      task = server.listening
+        ? server.restart(checked.port)
+        : server.start(checked.port);
     }
-    if (!liveServer) startLiveSyncService();
-    const server = liveServer;
-    if (!server) {
-      livePortMessage = "本机同步服务无法启动";
-      paintLivePanel();
-      return Promise.resolve({ ok: false, message: livePortMessage });
-    }
-    const task = server.listening
-      ? server.restart(checked.port)
-      : server.start(checked.port);
-    return task.then((result) => {
-      if (!result || !result.ok)
-        livePortMessage =
-          (result && result.error && result.error.message) || "端口应用失败";
-      else livePortMessage = null;
-      paintLivePanel();
-      return result;
-    });
+    return Promise.resolve(task)
+      .then((result) => {
+        if (!liveServer) {
+          restoreStoredPort();
+          livePortMessage = livePortMessage || "本机同步服务无法启动";
+          paintLivePanel();
+          return { ok: false, message: livePortMessage };
+        }
+        if (!result || !result.ok) {
+          restoreStoredPort();
+          livePortMessage =
+            (result && result.error && result.error.message) || "端口应用失败";
+          paintLivePanel();
+          return result || { ok: false, message: livePortMessage };
+        }
+        if (!temporary) {
+          try {
+            localStorage.setItem(LIVE_PORT_STORAGE_KEY, String(checked.port));
+          } catch {}
+        }
+        livePortMessage = null;
+        paintLivePanel();
+        return result;
+      })
+      .catch((error) => {
+        restoreStoredPort();
+        livePortMessage = String((error && error.message) || error);
+        paintLivePanel();
+        return { ok: false, message: livePortMessage };
+      });
   }
   function copyLiveText(text) {
     if (!text) return;
@@ -7832,7 +8675,7 @@
     const previous = liveTempPort ?? readStoredLivePort();
     const suggested = previous === LIVE_DEFAULT_PORT ? LIVE_DEFAULT_PORT + 1 : previous;
     new Dialog({
-      id: "kasuga_live_temp_port",
+      id: "lattice_live_temp_port",
       title: "本窗口临时端口",
       form: {
         port: {
@@ -8040,12 +8883,12 @@
     const connections = Array.isArray(snapshot.connections)
       ? snapshot.connections
       : [];
-    const wrap = element("div", { className: "kasuga-live-client-dialog" });
+    const wrap = element("div", { className: "lattice-live-client-dialog" });
     if (!connections.length) {
       wrap.append(
         element(
           "p",
-          { className: "kasuga-hint" },
+          { className: "lattice-hint" },
           `暂无客户端连接。请在单人本地世界执行游戏命令 ${command}。`,
         ),
       );
@@ -8053,11 +8896,11 @@
       for (const conn of connections) {
         const row = element("div", {
           className:
-            "kasuga-live-connection" + (conn.active ? " is-active" : ""),
+            "lattice-live-connection" + (conn.active ? " is-active" : ""),
         });
         row.dataset.connectionId = conn.connectionId;
         row.dataset.action = "connection-row";
-        const title = element("div", { className: "kasuga-live-connection-title" });
+        const title = element("div", { className: "lattice-live-connection-title" });
         title.append(
           element("strong", {}, conn.label || "(未命名客户端)"),
           document.createTextNode(conn.active ? " · 当前活动" : " · 非活动"),
@@ -8066,20 +8909,20 @@
         row.append(
           element(
             "div",
-            { className: "kasuga-hint" },
+            { className: "lattice-hint" },
             `客户端 id：${conn.connectionId}`,
           ),
         );
         row.append(
-          element("div", { className: "kasuga-hint" }, `gameDir：${conn.gameDir}`),
+          element("div", { className: "lattice-hint" }, `gameDir：${conn.gameDir}`),
         );
         row.append(
-          element("div", { className: "kasuga-hint" }, `packDir：${conn.packDir}`),
+          element("div", { className: "lattice-hint" }, `packDir：${conn.packDir}`),
         );
         row.append(
           element(
             "div",
-            { className: "kasuga-hint" },
+            { className: "lattice-hint" },
             `pid ${conn.pid} · 协议 ${conn.protocol} · 最近活动 ${relativeLiveTime(conn.lastSeen)} · ${conn.status}`,
           ),
         );
@@ -8087,7 +8930,7 @@
         row.append(
           element(
             "div",
-            { className: "kasuga-hint" },
+            { className: "lattice-hint" },
             `游戏状态：${report.mounted ? "已挂载" : "未挂载"} · 已重载 ${report.completedReloads || 0} 次${report.lastError ? " · 错误：" + report.lastError : ""}`,
           ),
         );
@@ -8095,12 +8938,12 @@
           row.append(
             element(
               "div",
-              { className: "kasuga-hint" },
+              { className: "lattice-hint" },
               `Lattice ${conn.latticeVersion}`,
             ),
           );
         if (!conn.active) {
-          const controls = element("div", { className: "kasuga-row" });
+          const controls = element("div", { className: "lattice-row" });
           const activeButton = element("button", { type: "button" }, "设为活动");
           activeButton.dataset.action = "set-active-connection";
           activeButton.onclick = () =>
@@ -8126,7 +8969,7 @@
       }
     }
     const dialog = new Dialog({
-      id: "kasuga_live_clients",
+      id: "lattice_live_clients",
       title: "选择客户端",
       width: 560,
       singleButton: true,
@@ -8142,7 +8985,7 @@
   function appendLiveSyncPanel(root) {
     if (!configPanel || !root) return;
     destroyLiveSyncPanel();
-    const container = element("div", { className: "kasuga-live-sync-host" });
+    const container = element("div", { className: "lattice-live-sync-host" });
     root.append(container);
     liveSyncVue = new Vue({
       data: () => ({ revision: 0 }),
@@ -8153,17 +8996,17 @@
           const lineAttrs = title ? { title } : {};
           return h(
             "div",
-            { class: "kasuga-live-statusline", attrs: lineAttrs },
+            { class: "lattice-live-statusline", attrs: lineAttrs },
             [
               h("span", {
-                class: "kasuga-live-dot" + (dotClass ? " " + dotClass : ""),
+                class: "lattice-live-dot" + (dotClass ? " " + dotClass : ""),
                 attrs: { "aria-hidden": "true" },
               }),
               h(
                 "span",
                 {
                   class:
-                    "kasuga-live-status-text" + (textClass ? " " + textClass : ""),
+                    "lattice-live-status-text" + (textClass ? " " + textClass : ""),
                   attrs,
                 },
                 text,
@@ -8177,7 +9020,7 @@
             h(
               "p",
               {
-                class: "kasuga-error kasuga-live-message",
+                class: "lattice-error lattice-live-message",
                 attrs: { "data-action": "live-service-message", role: "status" },
               },
               model.errorText,
@@ -8188,7 +9031,7 @@
             h(
               "p",
               {
-                class: "kasuga-hint kasuga-live-message",
+                class: "lattice-hint lattice-live-message",
                 attrs: { "data-action": "live-service-hint" },
               },
               model.hintText,
@@ -8196,13 +9039,13 @@
           );
         const tempActions =
           model.showTempButton || model.showRestoreButton
-            ? h("div", { class: "kasuga-row kasuga-live-temp-actions" }, [
+            ? h("div", { class: "lattice-row lattice-live-temp-actions" }, [
                 ...(model.showTempButton
                   ? [
                       h(
                         "button",
                         {
-                          class: "kasuga-live-button",
+                          class: "lattice-live-button",
                           attrs: {
                             type: "button",
                             "data-action": "temp-live-port",
@@ -8220,7 +9063,7 @@
                       h(
                         "button",
                         {
-                          class: "kasuga-live-button",
+                          class: "lattice-live-button",
                           attrs: {
                             type: "button",
                             "data-action": "restore-live-port",
@@ -8238,7 +9081,7 @@
                   : []),
               ])
             : null;
-        const serviceBlock = h("div", { class: "kasuga-live-service" }, [
+        const serviceBlock = h("div", { class: "lattice-live-service" }, [
           statusText(
             model.clientText,
             model.activeConnection ? "is-on" : "",
@@ -8255,13 +9098,13 @@
             "div",
             {
               class:
-                "kasuga-field kasuga-live-port-field" +
+                "lattice-field lattice-live-port-field" +
                 (model.desktop ? "" : " is-disabled"),
             },
             [
               h(
                 "label",
-                { class: "kasuga-label", attrs: { for: "kasuga-live-port" } },
+                { class: "lattice-label", attrs: { for: "lattice-live-port" } },
                 "端口号",
               ),
               model.desktop
@@ -8277,7 +9120,7 @@
                     },
                     attrs: {
                       "data-action": "live-port-input",
-                      "data-input-id": "kasuga-live-port",
+                      "data-input-id": "lattice-live-port",
                       "data-input-label": "端口号",
                     },
                     on: {
@@ -8301,9 +9144,9 @@
                   })
                 : h("input", {
                     class:
-                      "dark_bordered focusable_input kasuga-live-port-input",
+                      "dark_bordered focusable_input lattice-live-port-input",
                     attrs: {
-                      id: "kasuga-live-port",
+                      id: "lattice-live-port",
                       type: "number",
                       min: "1024",
                       max: "65535",
@@ -8323,11 +9166,11 @@
                   }),
             ],
           ),
-          h("div", { class: "kasuga-row kasuga-live-service-actions" }, [
+          h("div", { class: "lattice-row lattice-live-service-actions" }, [
             h(
               "button",
               {
-                class: "kasuga-live-button",
+                class: "lattice-live-button",
                 attrs: { type: "button", "data-action": "restart-live-service" },
                 domProps: { disabled: !model.desktop },
                 on: {
@@ -8342,7 +9185,7 @@
             h(
               "button",
               {
-                class: "kasuga-live-button",
+                class: "lattice-live-button",
                 attrs: { type: "button", "data-action": "choose-client" },
                 domProps: { disabled: !model.desktop },
                 on: {
@@ -8362,7 +9205,7 @@
         if (model.desktop) {
           if (!model.projects.length)
             projectNodes.push(
-              h("p", { class: "kasuga-hint" }, "当前窗口没有打开的工程。"),
+              h("p", { class: "lattice-hint" }, "当前窗口没有打开的工程。"),
             );
           model.projects.forEach((item, index) => {
             const project = item.project,
@@ -8401,9 +9244,9 @@
               "_",
             );
             const gameIdNode = h("input", {
-              class: "dark_bordered focusable_input kasuga-live-gameid-input",
+              class: "dark_bordered focusable_input lattice-live-gameid-input",
               attrs: {
-                id: "kasuga-live-gameid-" + uid,
+                id: "lattice-live-gameid-" + uid,
                 type: "text",
                 placeholder: "(默认为项目名称)",
                 spellcheck: "false",
@@ -8446,23 +9289,23 @@
               },
             });
             const projectChildren = [
-              h("div", { class: "kasuga-live-project-title" }, displayName),
+              h("div", { class: "lattice-live-project-title" }, displayName),
               h(
                 "div",
                 {
                   class:
-                    "kasuga-live-statusline kasuga-live-project-statusline",
+                    "lattice-live-statusline lattice-live-project-statusline",
                 },
                 [
                   h("span", {
-                    class: "kasuga-live-dot" + statusDot,
+                    class: "lattice-live-dot" + statusDot,
                     attrs: { "aria-hidden": "true" },
                   }),
                   h(
                     "span",
                     {
                       class:
-                        "kasuga-live-status-text kasuga-live-project-status",
+                        "lattice-live-status-text lattice-live-project-status",
                       attrs: { "data-action": "project-status" },
                     },
                     status,
@@ -8473,15 +9316,15 @@
                 "div",
                 {
                   class:
-                    "kasuga-field kasuga-live-gameid-field" +
+                    "lattice-field lattice-live-gameid-field" +
                     (model.desktop && !busy ? "" : " is-disabled"),
                 },
                 [
                   h(
                     "label",
                     {
-                      class: "kasuga-label",
-                      attrs: { for: "kasuga-live-gameid-" + uid },
+                      class: "lattice-label",
+                      attrs: { for: "lattice-live-gameid-" + uid },
                     },
                     "游戏内id",
                   ),
@@ -8493,7 +9336,7 @@
                     h(
                       "p",
                       {
-                        class: "kasuga-error kasuga-live-gameid-error",
+                        class: "lattice-error lattice-live-gameid-error",
                         attrs: { "data-action": "game-id-error" },
                       },
                       gameIdError,
@@ -8502,22 +9345,22 @@
                 : []),
               h(
                 "div",
-                { class: "kasuga-field kasuga-live-preview-field" },
+                { class: "lattice-field lattice-live-preview-field" },
                 [
                   h(
                     "label",
                     {
-                      class: "kasuga-label",
-                      attrs: { for: "kasuga-live-command-" + uid },
+                      class: "lattice-label",
+                      attrs: { for: "lattice-live-command-" + uid },
                     },
                     "预览命令",
                   ),
-                  h("div", { class: "kasuga-live-command-wrap" }, [
+                  h("div", { class: "lattice-live-command-wrap" }, [
                     h("input", {
                       class:
-                        "dark_bordered focusable_input kasuga-live-command-input",
+                        "dark_bordered focusable_input lattice-live-command-input",
                       attrs: {
-                        id: "kasuga-live-command-" + uid,
+                        id: "lattice-live-command-" + uid,
                         type: "text",
                         "data-action": "preview-command",
                         placeholder: "/lattice_preview place …",
@@ -8528,7 +9371,7 @@
                     h(
                       "button",
                       {
-                        class: "kasuga-live-copy-button",
+                        class: "lattice-live-copy-button",
                         attrs: {
                           type: "button",
                           title: "复制预览命令",
@@ -8559,11 +9402,11 @@
                   ]),
                 ],
               ),
-              h("div", { class: "kasuga-row kasuga-live-project-actions" }, [
+              h("div", { class: "lattice-row lattice-live-project-actions" }, [
                 h(
                   "button",
                   {
-                    class: "kasuga-live-button",
+                    class: "lattice-live-button",
                     attrs: { type: "button", "data-action": "sync-project" },
                     domProps: { disabled: busy || !model.desktop },
                     on: {
@@ -8584,7 +9427,7 @@
                   },
                   busy ? "同步中…" : "立即同步",
                 ),
-                h("label", { class: "kasuga-live-auto" }, [
+                h("label", { class: "lattice-live-auto" }, [
                   h("input", {
                     attrs: {
                       type: "checkbox",
@@ -8614,7 +9457,7 @@
                 ? [
                     h(
                       "p",
-                      { class: "kasuga-hint kasuga-live-project-hint" },
+                      { class: "lattice-hint lattice-live-project-hint" },
                       mapping.warning,
                     ),
                   ]
@@ -8623,7 +9466,7 @@
                 ? [
                     h(
                       "p",
-                      { class: "kasuga-error kasuga-live-project-error" },
+                      { class: "lattice-error lattice-live-project-error" },
                       mapping.error,
                     ),
                   ]
@@ -8632,7 +9475,7 @@
                 ? [
                     h(
                       "p",
-                      { class: "kasuga-error kasuga-live-project-error" },
+                      { class: "lattice-error lattice-live-project-error" },
                       runtime.error,
                     ),
                   ]
@@ -8643,7 +9486,7 @@
                 "div",
                 {
                   key,
-                  class: "kasuga-live-project",
+                  class: "lattice-live-project",
                   attrs: {
                     "data-project-uuid":
                       (project && project.uuid != null && project.uuid) || "",
@@ -8662,65 +9505,28 @@
               h(
                 "p",
                 {
-                  class: "kasuga-hint kasuga-live-batch-message",
+                  class: "lattice-hint lattice-live-batch-message",
                   attrs: { "data-action": "live-batch-message" },
                 },
                 model.batchMessage,
               ),
             );
         }
-        const legacy = h("details", { class: "kasuga-live-legacy" }, [
-          h("summary", {}, "高级：旧手动同步模式（目录 / 资源 ID）"),
-          h("div", { class: "kasuga-row" }, [
-            h(
-              "button",
-              {
-                attrs: { type: "button", "data-action": "sync-config" },
-                on: { click: () => panelGuard(() => configureSync()) },
-              },
-              "自动同步设置",
-            ),
-            h(
-              "button",
-              {
-                attrs: { type: "button", "data-action": "sync-now" },
-                on: {
-                  click: () =>
-                    panelGuard(() => {
-                      if (!isDesktopHost())
-                        throw Error(
-                          "自动同步需要 Blockbench 桌面版的本地文件权限",
-                        );
-                      syncToGame(Project);
-                      refreshConfig(true);
-                    }),
-                },
-              },
-              "立即同步当前工程（旧模式）",
-            ),
-          ]),
-          h(
-            "p",
-            { class: "kasuga-hint" },
-            "旧版手动选择资源包目录、资源 ID 与格式的兼容入口；新默认按工程文件名自动连接，不需要在这里填写。",
-          ),
-        ]);
         return h(
           "section",
           {
-            class: "kasuga-live-sync",
+            class: "lattice-live-sync",
             attrs: { "data-section": "live-sync", "aria-label": "同步设置" },
           },
           [
             serviceBlock,
             h(
               "div",
-              { class: "kasuga-live-projects-heading" },
+              { class: "lattice-live-projects-heading" },
               "项目同步设置",
             ),
             ...projectNodes,
             ...batchNodes,
-            legacy,
           ],
         );
       },
@@ -8736,188 +9542,115 @@
       vue.revision = (vue.revision || 0) + 1;
     } catch {}
   }
-  function configureSync() {
-    if (!isApp) throw Error("自动同步需要 Blockbench 桌面版的本地文件权限");
-    const project = Project,
-      previous = syncConfigs.get(project) || {},
-      directory = Blockbench.pickDirectory({
-        title: "选择游戏 resourcepacks/lattice_live 目录",
-        startpath: previous.directory,
-      });
-    if (!directory) return;
-    new Dialog({
-      id: "kasuga_live_sync",
-      title: "保存后同步到游戏",
-      form: {
-        enabled: {
-          type: "checkbox",
-          label: "保存后自动同步",
-          value: previous.enabled !== false,
-        },
-        resource: {
-          type: "text",
-          label: "游戏模型资源 ID",
-          value: previous.resource || "lattice_live:models/preview.bbmodel",
-        },
-        format: {
-          type: "select",
-          label: "同步格式",
-          value: previous.format || "project",
-          options: {
-            project: "bbmodel（推荐，纹理内嵌）",
-            java_block: "Java 方块 / 物品 JSON",
-            bedrock: "基岩版 .geo.json",
-          },
-        },
-      },
-      onConfirm(result) {
-        guarded(() => {
-          if (Project !== project) throw Error("项目已切换，请重新配置");
-          const config = { ...result, directory };
-          syncToGame(project, config);
-          syncConfigs.set(project, config);
-          persistSync(project);
-          this.hide();
-          refreshConfig(true);
-        })();
-      },
-    }).show();
-  }
-  function syncKey(project) {
-    return project?.save_path ? "lattice_live:" + project.save_path : null;
-  }
-  function persistSync(project) {
-    const key = syncKey(project),
-      config = syncConfigs.get(project);
-    if (key && config) localStorage.setItem(key, JSON.stringify(config));
-  }
-  function restoreSync(project = Project) {
-    if (!project || syncConfigs.has(project) || !isApp) return;
-    const key = syncKey(project);
-    if (!key) return;
-    try {
-      const config = JSON.parse(localStorage.getItem(key) || "null");
-      if (config) syncConfigs.set(project, config);
-    } catch (error) {
-      console.warn("[Lattice] Invalid local sync settings", error);
-    }
-  }
-  function syncToGame(project, config = syncConfigs.get(project)) {
-    if (!config) throw Error("先设置自动同步目录和游戏模型资源 ID");
-    if (project !== Project) return;
-    validate(capture());
-    const format = config.format || "project";
-    if (
-      format === "project"
-        ? !config.resource.endsWith(".bbmodel")
-        : !config.resource.endsWith(".json")
-    )
-      throw Error("模型资源 ID 的扩展名与同步格式不一致");
-    if (format === "java_block" && Format.id !== "java_block")
-      throw Error("Java 同步需要 Java 方块 / 物品项目");
-    if (format === "bedrock" && !Format.id.startsWith("bedrock"))
-      throw Error("基岩同步需要基岩版项目");
-    const nodeFs = require("fs"),
-      nodePath = require("path"),
-      model = Codecs[format].compile({ raw: true });
-    const path = writeLivePack(nodeFs, nodePath, config, model);
-    Blockbench.showQuickMessage(`已同步 ${config.resource}`);
-    return path;
-  }
   function installConfigUI() {
     const style = Blockbench.addCSS(`
-      #panel_kasuga_components {padding:8px;overflow:auto;min-width:230px}
-      #panel_kasuga_components .kasuga-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
-      #panel_kasuga_components .kasuga-row input {width:29%;min-width:0;flex:1}
-      #panel_kasuga_components .kasuga-tabs {gap:4px;flex-wrap:nowrap;margin:0 0 8px;padding-bottom:4px;border-bottom:1px solid var(--color-border)}
-      #panel_kasuga_components .kasuga-tabs .kasuga-tab {flex:1 1 0;min-width:0;padding:4px 5px;white-space:nowrap;font-size:12px}
-      #panel_kasuga_components .kasuga-tabs .kasuga-tab.is-active {color:var(--color-accent);border-color:var(--color-accent);font-weight:600;background:var(--color-selected, rgba(0,0,0,.08))}
-      #panel_kasuga_components .kasuga-tab-body, #panel_kasuga_components .kasuga-tab-panel {min-width:0}
-      #panel_kasuga_components .kasuga-live-sync-host {min-width:0}
-      #panel_kasuga_components .kasuga-live-sync {margin-top:0;border-top:0;padding-top:0;display:flex;flex-direction:column;gap:6px;min-width:0}
-      #panel_kasuga_components .kasuga-live-service {display:flex;flex-direction:column;gap:6px;min-width:0}
-      #panel_kasuga_components .kasuga-live-statusline {display:flex;align-items:flex-start;gap:7px;line-height:1.35;min-width:0}
-      #panel_kasuga_components .kasuga-live-dot {box-sizing:border-box;width:10px;height:10px;flex:0 0 10px;margin-top:3px;border-radius:50%;border:1px solid var(--color-border);background:var(--color-selected, rgba(0,0,0,.08))}
-      #panel_kasuga_components .kasuga-live-dot.is-on {background:#bfe8b8;border-color:#8dc784}
-      #panel_kasuga_components .kasuga-live-dot.is-busy {background:var(--color-accent);border-color:var(--color-accent);opacity:.65}
-      #panel_kasuga_components .kasuga-live-dot.is-error {background:var(--color-error,#d33);border-color:var(--color-error,#d33)}
-      #panel_kasuga_components .kasuga-live-status-text {font-size:13px;min-width:0;white-space:normal;overflow-wrap:anywhere}
-      #panel_kasuga_components .kasuga-live-project-statusline {margin-top:1px}
-      #panel_kasuga_components .kasuga-live-port-input, #panel_kasuga_components .kasuga-live-gameid-input, #panel_kasuga_components .kasuga-live-command-input {display:block;width:100%;box-sizing:border-box;min-width:0}
-      #panel_kasuga_components .kasuga-live-command-input {padding-right:30px}
-      #panel_kasuga_components .kasuga-live-service-actions, #panel_kasuga_components .kasuga-live-temp-actions {display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 0}
-      #panel_kasuga_components .kasuga-live-button {flex:1 1 0;min-width:0;white-space:normal}
-      #panel_kasuga_components .kasuga-live-button:disabled {opacity:.5}
-      #panel_kasuga_components .kasuga-live-service-actions .kasuga-live-button {flex:1 1 0}
-      #panel_kasuga_components .kasuga-live-message {margin:0;white-space:normal}
-      #panel_kasuga_components .kasuga-live-copy-button {display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;min-width:0;padding:0;flex:none}
-      #panel_kasuga_components .kasuga-live-copy-button i {font-size:18px;line-height:1;margin:0}
-      #panel_kasuga_components .kasuga-live-copy-button:disabled {opacity:.5}
-      #panel_kasuga_components .kasuga-live-copy-button.is-inline {width:28px;height:26px}
-      #panel_kasuga_components .kasuga-live-copy-button.is-inline i {font-size:16px}
-      #panel_kasuga_components .kasuga-live-projects-heading {font-size:12px;font-weight:600;padding-bottom:4px;margin:8px 0 0;border-bottom:1px solid var(--color-border)}
-      #panel_kasuga_components .kasuga-live-project {display:flex;flex-direction:column;gap:4px;padding:8px 0 2px;border-top:1px solid var(--color-border);min-width:0}
-      #panel_kasuga_components .kasuga-live-project-title {font-size:13px;font-weight:600;overflow-wrap:anywhere}
-      #panel_kasuga_components .kasuga-live-command-wrap {position:relative;display:flex;align-items:center;min-width:0}
-      #panel_kasuga_components .kasuga-live-command-wrap .kasuga-live-copy-button {position:absolute;right:3px;top:50%;transform:translateY(-50%)}
-      #panel_kasuga_components .kasuga-live-project-actions {display:flex;gap:10px;align-items:center;flex-wrap:nowrap;margin:4px 0 0}
-      #panel_kasuga_components .kasuga-live-project-actions .kasuga-live-button {flex:0 0 46%}
-      #panel_kasuga_components .kasuga-live-auto {display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;font-size:12px;line-height:1.2;margin:0;cursor:pointer;white-space:normal}
-      #panel_kasuga_components .kasuga-live-auto input {width:auto;min-width:0;flex:none;margin:0}
-      #panel_kasuga_components .kasuga-live-project-status {font-size:13px;font-weight:600}
-      #panel_kasuga_components .kasuga-live-project-hint, #panel_kasuga_components .kasuga-live-project-error, #panel_kasuga_components .kasuga-live-gameid-error {margin:0;white-space:normal;overflow-wrap:anywhere}
-      #panel_kasuga_components .kasuga-live-batch-message {margin:0}
-      #panel_kasuga_components details.kasuga-live-legacy {margin-top:6px}
-      #panel_kasuga_components details.kasuga-live-legacy .kasuga-row button {flex:1 1 0;min-width:0;white-space:normal;height:auto;min-height:32px}
-      #kasuga_live_clients .kasuga-live-client-dialog {max-height:60vh;overflow:auto;min-width:420px}
-      #kasuga_live_clients .kasuga-live-connection {border:1px solid var(--color-border);border-radius:4px;padding:6px;margin:0 0 6px}
-      #kasuga_live_clients .kasuga-live-connection.is-active {border-color:var(--color-accent)}
-      #kasuga_live_clients .kasuga-live-connection-title {font-size:13px;margin-bottom:3px}
-      #kasuga_live_clients .kasuga-hint {font-size:11px;opacity:.72;white-space:normal;overflow-wrap:anywhere;margin:2px 0}
-      #kasuga_live_clients .kasuga-live-connection .kasuga-row {display:flex;gap:6px;margin-top:5px}
-      #panel_kasuga_components .kasuga-constant-toggles, #panel_kasuga_components .kasuga-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-field, #panel_kasuga_components .kasuga-mask-toggles .kasuga-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
-      #panel_kasuga_components .kasuga-constant-toggles input, #panel_kasuga_components .kasuga-mask-toggles input {width:auto;flex:none;margin:0}
-      #panel_kasuga_components .kasuga-constant-toggles .kasuga-label, #panel_kasuga_components .kasuga-mask-toggles .kasuga-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
-      #panel_kasuga_components .kasuga-ik-coordinate-disabled {opacity:.4;pointer-events:none}
-      #panel_kasuga_components .kasuga-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
-      #panel_kasuga_components .kasuga-lib-ik-preview label {margin:0;cursor:pointer}
-      #panel_kasuga_components .kasuga-lib-ik-preview input {margin:0;flex:none}
-      #panel_kasuga_components .kasuga-field {padding:6px 0;border-top:1px solid var(--color-border)}
-      #panel_kasuga_components .kasuga-field.is-disabled {opacity:.4;pointer-events:none}
-      #panel_kasuga_components .kasuga-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
-      #panel_kasuga_components .kasuga-label {display:block;margin-bottom:5px;font-size:12px}
-      #panel_kasuga_components .kasuga-label input {margin-right:6px}
-      #panel_kasuga_components .kasuga-status {color:var(--color-accent);padding:6px 0;white-space:normal}
-      #panel_kasuga_components .kasuga-hint {font-size:11px;opacity:.72;white-space:normal}
-      #panel_kasuga_components .kasuga-error {color:var(--color-error, #d33);font-size:11px;white-space:normal}
-      #panel_kasuga_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
-      #panel_kasuga_components summary {cursor:pointer;font-size:12px;padding:4px 0}
-      #panel_kasuga_components .kasuga-quick button {flex:1;min-height:32px;color:var(--color-accent)}
-      #panel_kasuga_components select {max-width:100%;margin-right:5px}
-      #panel_kasuga_components .kasuga-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
-      #panel_kasuga_components .kasuga-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
-      #panel_kasuga_components .kasuga-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
-      #panel_kasuga_components .kasuga-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
-      #panel_kasuga_components .kasuga-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-      .kasuga-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
-      .kasuga-particle-palette .sp-palette-row {display:flex;clear:both}
-      .kasuga-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
+      /* Element panel height chain: the attached tab fills its host container,
+         with a flex basis of the transform tab's height (--main-panel-height).
+         The container therefore defaults to host height + tab bar, and any
+         native splitter resize (inline fixed height) grows/shrinks the scroll
+         viewport with it — no dead blank, and the outliner keeps the rest. */
+      #panel_element {overflow-y:auto;overflow-x:hidden}
+      #panel_element.attached {flex:1 1 var(--main-panel-height,260px);min-height:0}
+      #panel_element:not(.attached) {max-height:70vh}
+      /* Folding the growable outliner removes the only flex absorber in the
+         sidebar; let the transform/element group take the remaining height
+         (overriding any dragged fixed height until the outliner unfolds). */
+      .sidebar:has(> .panel_container[panel_id="outliner"].folded) > .panel_container[panel_id="transform"] {flex-grow:1;height:auto !important;min-height:0}
+      .sidebar:has(> .panel_container[panel_id="outliner"].folded) .panel_sidebar_resize_handle {display:none !important}
+      /* Attached to a host tablist (e.g. UV), the LATTICE panel must size from
+         its own content instead of the host's --main-panel-height, which UV
+         updates from its collapsed node height. */
+      #panel_lattice_model_components.attached, #panel_lattice_model_components.attached.grow {flex:1 1 auto;height:auto;min-height:0}
+      #panel_lattice_model_components {padding:8px;overflow:auto;min-width:230px}
+      #panel_lattice_model_components .lattice-row {display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
+      #panel_lattice_model_components .lattice-row input {width:29%;min-width:0;flex:1}
+      #panel_lattice_model_components .lattice-tabs {gap:4px;flex-wrap:nowrap;margin:0 0 8px;padding-bottom:4px;border-bottom:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-tabs .lattice-tab {flex:1 1 0;min-width:0;padding:4px 5px;white-space:nowrap;font-size:12px}
+      #panel_lattice_model_components .lattice-tabs .lattice-tab.is-active {color:var(--color-accent);border-color:var(--color-accent);font-weight:600;background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_lattice_model_components .lattice-tab-body, #panel_lattice_model_components .lattice-tab-panel {min-width:0}
+      #panel_lattice_model_components .lattice-live-sync-host {min-width:0}
+      #panel_lattice_model_components .lattice-live-sync {margin-top:0;border-top:0;padding-top:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_lattice_model_components .lattice-live-service {display:flex;flex-direction:column;gap:6px;min-width:0}
+      #panel_lattice_model_components .lattice-live-statusline {display:flex;align-items:flex-start;gap:7px;line-height:1.35;min-width:0}
+      #panel_lattice_model_components .lattice-live-dot {box-sizing:border-box;width:10px;height:10px;flex:0 0 10px;margin-top:3px;border-radius:50%;border:1px solid var(--color-border);background:var(--color-selected, rgba(0,0,0,.08))}
+      #panel_lattice_model_components .lattice-live-dot.is-on {background:#bfe8b8;border-color:#8dc784}
+      #panel_lattice_model_components .lattice-live-dot.is-busy {background:var(--color-accent);border-color:var(--color-accent);opacity:.65}
+      #panel_lattice_model_components .lattice-live-dot.is-error {background:var(--color-error,#d33);border-color:var(--color-error,#d33)}
+      #panel_lattice_model_components .lattice-live-status-text {font-size:13px;min-width:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-project-statusline {margin-top:1px}
+      #panel_lattice_model_components .lattice-live-port-input, #panel_lattice_model_components .lattice-live-gameid-input, #panel_lattice_model_components .lattice-live-command-input {display:block;width:100%;box-sizing:border-box;min-width:0}
+      #panel_lattice_model_components .lattice-live-command-input {padding-right:30px}
+      #panel_lattice_model_components .lattice-live-service-actions, #panel_lattice_model_components .lattice-live-temp-actions {display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 0}
+      #panel_lattice_model_components .lattice-live-button {flex:1 1 0;min-width:0;white-space:normal}
+      #panel_lattice_model_components .lattice-live-button:disabled {opacity:.5}
+      #panel_lattice_model_components .lattice-live-service-actions .lattice-live-button {flex:1 1 0}
+      #panel_lattice_model_components .lattice-live-message {margin:0;white-space:normal}
+      #panel_lattice_model_components .lattice-live-copy-button {display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;min-width:0;padding:0;flex:none}
+      #panel_lattice_model_components .lattice-live-copy-button i {font-size:18px;line-height:1;margin:0}
+      #panel_lattice_model_components .lattice-live-copy-button:disabled {opacity:.5}
+      #panel_lattice_model_components .lattice-live-copy-button.is-inline {width:28px;height:26px}
+      #panel_lattice_model_components .lattice-live-copy-button.is-inline i {font-size:16px}
+      #panel_lattice_model_components .lattice-live-projects-heading {font-size:12px;font-weight:600;padding-bottom:4px;margin:8px 0 0;border-bottom:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-live-project {display:flex;flex-direction:column;gap:4px;padding:8px 0 2px;border-top:1px solid var(--color-border);min-width:0}
+      #panel_lattice_model_components .lattice-live-project-title {font-size:13px;font-weight:600;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-command-wrap {position:relative;display:flex;align-items:center;min-width:0}
+      #panel_lattice_model_components .lattice-live-command-wrap .lattice-live-copy-button {position:absolute;right:3px;top:50%;transform:translateY(-50%)}
+      #panel_lattice_model_components .lattice-live-project-actions {display:flex;gap:10px;align-items:center;flex-wrap:nowrap;margin:4px 0 0}
+      #panel_lattice_model_components .lattice-live-project-actions .lattice-live-button {flex:0 0 46%}
+      #panel_lattice_model_components .lattice-live-auto {display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;font-size:12px;line-height:1.2;margin:0;cursor:pointer;white-space:normal}
+      #panel_lattice_model_components .lattice-live-auto input {width:auto;min-width:0;flex:none;margin:0}
+      #panel_lattice_model_components .lattice-live-project-status {font-size:13px;font-weight:600}
+      #panel_lattice_model_components .lattice-live-project-hint, #panel_lattice_model_components .lattice-live-project-error, #panel_lattice_model_components .lattice-live-gameid-error {margin:0;white-space:normal;overflow-wrap:anywhere}
+      #panel_lattice_model_components .lattice-live-batch-message {margin:0}
+      #lattice_live_clients .lattice-live-client-dialog {max-height:60vh;overflow:auto;min-width:420px}
+      #lattice_live_clients .lattice-live-connection {border:1px solid var(--color-border);border-radius:4px;padding:6px;margin:0 0 6px}
+      #lattice_live_clients .lattice-live-connection.is-active {border-color:var(--color-accent)}
+      #lattice_live_clients .lattice-live-connection-title {font-size:13px;margin-bottom:3px}
+      #lattice_live_clients .lattice-hint {font-size:11px;opacity:.72;white-space:normal;overflow-wrap:anywhere;margin:2px 0}
+      #lattice_live_clients .lattice-live-connection .lattice-row {display:flex;gap:6px;margin-top:5px}
+      #panel_lattice_model_components .lattice-constant-toggles, #panel_lattice_model_components .lattice-mask-toggles {flex-wrap:nowrap;gap:4px;align-items:stretch}
+      #panel_lattice_model_components .lattice-constant-toggles .lattice-field, #panel_lattice_model_components .lattice-mask-toggles .lattice-field {flex:1 1 0;min-width:0;margin:0;padding:4px 3px;border:1px solid var(--color-border);border-radius:3px;display:flex;align-items:center;gap:3px;white-space:nowrap}
+      #panel_lattice_model_components .lattice-constant-toggles input, #panel_lattice_model_components .lattice-mask-toggles input {width:auto;flex:none;margin:0}
+      #panel_lattice_model_components .lattice-constant-toggles .lattice-label, #panel_lattice_model_components .lattice-mask-toggles .lattice-label {margin:0;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+      #panel_lattice_model_components .lattice-ik-coordinate-disabled {opacity:.4;pointer-events:none}
+      #panel_lattice_model_components .lattice-lib-ik-preview {display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:12px}
+      #panel_lattice_model_components .lattice-lib-ik-preview label {margin:0;cursor:pointer}
+      #panel_lattice_model_components .lattice-lib-ik-preview input {margin:0;flex:none}
+      #panel_lattice_model_components .lattice-field {padding:6px 0;border-top:1px solid var(--color-border)}
+      #panel_lattice_model_components .lattice-field.is-disabled {opacity:.4;pointer-events:none}
+      #panel_lattice_model_components .lattice-dof-flag {display:inline-block;font-size:11px;padding:1px 6px;border:1px solid var(--color-border);opacity:.75}
+      #panel_lattice_model_components .lattice-label {display:block;margin-bottom:5px;font-size:12px}
+      #panel_lattice_model_components .lattice-label input {margin-right:6px}
+      #panel_lattice_model_components .lattice-status {color:var(--color-accent);padding:6px 0;white-space:normal}
+      #panel_lattice_model_components .lattice-hint {font-size:11px;opacity:.72;white-space:normal}
+      #panel_lattice_model_components .lattice-error {color:var(--color-error, #d33);font-size:11px;white-space:normal}
+      #panel_lattice_model_components details {margin:10px 0;border-top:1px solid var(--color-border);padding-top:8px}
+      #panel_lattice_model_components summary {cursor:pointer;font-size:12px;padding:4px 0}
+      #panel_lattice_model_components .lattice-quick button {flex:1;min-height:32px;color:var(--color-accent)}
+      #panel_lattice_model_components select {max-width:100%;margin-right:5px}
+      #panel_lattice_model_components .lattice-apply {position:sticky;bottom:0;background:var(--color-back);padding:6px 0}
+      #panel_lattice_model_components .lattice-chain-icon {width:20px;height:20px;flex:0 0 20px;margin-top:2px}
+      #panel_lattice_model_components .lattice-ik-fields {margin-left:calc(var(--indentation) * var(--indentation-offset));min-width:0}
+      #panel_lattice_model_components .lattice-ik-fields fieldset {border:0;padding:0;margin:0;min-width:0}
+      #panel_lattice_model_components .lattice-ik-fields > fieldset > legend {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+      .lattice-particle-palette .sp-palette {width:188px;overflow:visible;display:grid;grid-template-columns:repeat(6,28px);gap:2px}
+      .lattice-particle-palette .sp-palette-row {display:flex;clear:both}
+      .lattice-particle-palette .sp-thumb-el {position:relative;flex:none;float:none}
     `);
     configDisposers.push(() => style.delete());
     const outlinerStyle = Blockbench.addCSS(nativeIkOutlinerCss());
     configDisposers.push(() => outlinerStyle.delete());
-    const tool = new Tool("kasuga_config_tool", {
+    const tool = new Tool("lattice_config_tool", {
       name: "Lattice 骨骼配置",
       icon: "account_tree",
-      modes: ["kasuga_ik_mode", "kasuga_physics_mode"],
+      modes: ["lattice_ik_mode", "lattice_physics_mode"],
       transformerMode: "hidden",
       selectElements: false,
     });
     configDisposers.push(() => tool.delete());
     for (const mode of ["ik", "physics"])
       modes.push(
-        new Mode(`kasuga_${mode}_mode`, {
+        new Mode(`lattice_${mode}_mode`, {
           name: mode === "ik" ? "IK 配置模式" : "物理配置模式",
           icon: mode === "ik" ? "account_tree" : "sports_baseball",
           default_tool: tool.id,
@@ -8948,7 +9681,7 @@
     configDisposers.push(() => {
       outliner.condition = oldCondition;
     });
-    configPanel = new Panel("kasuga_components", {
+    configPanel = new Panel("lattice_model_components", {
       name: "LATTICE",
       icon: "tune",
       condition: () => !!Project && (inConfigMode() || Modes.edit),
@@ -8958,6 +9691,14 @@
       default_position: { slot: "left_bar", height: 600, sidebar_index: 0 },
       min_height: 240,
     });
+    function revealConfigPanelHost() {
+      if (!configPanel) return;
+      const host = configPanel.getHostPanel?.();
+      if (!host || !host.folded || host.open_attached_panel !== configPanel) return;
+      host.fold(false);
+      host.update?.();
+    }
+    listen(Blockbench, "select_mode", () => revealConfigPanelHost());
     const addDomListener = (type, fn) => {
       document.addEventListener(type, fn, true);
       configDisposers.push(() => document.removeEventListener(type, fn, true));
@@ -9021,7 +9762,6 @@
     ])
       listen(Blockbench, event, () => {
         if (!drag && !picking && !committingLibIk) {
-          restoreSync();
           refreshConfig(true);
         }
       });
@@ -9118,22 +9858,13 @@
           } catch {}
         }
         if (project) {
-          restoreSync(project);
-          persistSync(project);
+          const session = ensureLiveSession();
+          const autoEnabled = !!(project && session && session.isAuto(project));
+          if (autoEnabled && projectFileSave)
+            guarded(() => {
+              session.onSaved({ project, path });
+            })();
         }
-        const session = ensureLiveSession();
-        const autoEnabled = !!(project && session && session.isAuto(project));
-        if (project && autoEnabled && projectFileSave)
-          guarded(() => {
-            session.onSaved({ project, path });
-          })();
-        if (
-          project &&
-          project === Project &&
-          syncConfigs.get(project)?.enabled &&
-          !autoEnabled
-        )
-          guarded(() => syncToGame(project))();
         pendingSaveProjects.delete(codec);
         requestLivePanelPaint();
         return result;
@@ -9161,134 +9892,188 @@
       }
     });
     refreshConfig(true);
+    // Blockbench skips the constructor placement when persisted panel data has
+    // attached_to set, and plugin load does not run updateInterfacePanels after
+    // onload. Re-apply the layout so the panel is visible immediately in edit
+    // mode (and its host tablist picks up the attached node) without waiting for
+    // a mode switch.
+    if (configPanel) {
+      const hostId = configPanel.attached_to;
+      if (hostId && !Interface.Panels[hostId]) {
+        configPanel.position_data.attached_to = "";
+        configPanel.position_data.attached_index = 0;
+        configPanel.moveTo(configPanel.slot);
+      }
+      if (typeof updateInterfacePanels === "function") updateInterfacePanels();
+      revealConfigPanelHost();
+    }
   }
-  let lightDialog;
-  function editLight() {
-    const node = Locator.selected?.find((entry) => entry.lattice_light?.type);
-    if (!node) throw Error("请先选中 Lattice 光源定位点。");
+  let latticePanelValidationError = "";
+  function latticePanelEdited(elements) {
     stopPreview();
-    validate(capture());
-    lightDialog?.delete();
-    const light = node.lattice_light;
-    const colorpicker = new ColorPicker({id: "kasuga_light_color", name: "光源颜色", private: true, palette: true, value: light.color ?? "#ffffff"});
-    colorpicker.jq.spectrum("option", "showAlpha", false);
-    const typeIs = (type) => (form) => (form?.type ?? "point") === type;
-    const isArea = typeIs("area"),
-      isSpot = typeIs("spot"),
-      isMedium = (form) => ["volumetric", "spot"].includes(form?.type ?? "point");
-    lightDialog = new Dialog({
-      id: "kasuga_light", title: `光源 · ${node.name}`,
-      form: {
-        enabled: {label: "启用", type: "checkbox", value: light.enabled !== false},
-        type: {label: "光源类型", type: "select", options: {point: "点光源", area: "矩形面光源", volumetric: "球形体积光", spot: "聚光灯"}, value: light.type ?? "point"},
-        color: {label: "颜色 / HEX", type: "color", colorpicker, value: light.color ?? "#ffffff"},
-        use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: light.temperature !== undefined},
-        temperature: {label: "色温（K）", type: "number", value: light.temperature ?? 6500, min: 1000, max: 40000, condition: (form) => !!form?.use_temperature},
-        intensity: {label: "强度", type: "number", value: light.intensity ?? 4, min: 0, max: 1e6},
-        range: {label: "作用半径（像素，16 = 1 方块）", type: "number", value: light.range ?? 256, min: .001, max: 1e6},
-        width: {label: "面光宽度（像素）", type: "number", value: light.width ?? 16, min: .001, max: 1e6, condition: isArea},
-        height: {label: "面光高度（像素）", type: "number", value: light.height ?? 16, min: .001, max: 1e6, condition: isArea},
-        two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: !!light.two_sided, condition: isArea},
-        inner_angle: {label: "聚光内半角 / °（0–外半角，默认 15）", type: "number", value: light.inner_angle ?? 15, min: 0, max: 90, condition: isSpot},
-        outer_angle: {label: "聚光外半角 / °（>0 且 <90，默认 25）", type: "number", value: light.outer_angle ?? 25, min: 0, max: 90, condition: isSpot},
-        shadows: {label: "聚光灯投射模型阴影（默认开启，零旋转朝局部 +Z）", type: "checkbox", value: light.shadows !== false, condition: isSpot},
-        density: {label: "介质密度（每方块，体积光 / 聚光）", type: "number", value: light.density ?? .08, min: 0, max: 100, condition: isMedium},
-        anisotropy: {label: "介质散射各向异性（体积光 / 聚光）", type: "number", value: light.anisotropy ?? 0, min: -.9, max: .9, condition: isMedium},
-      },
-      onConfirm(result) {
-        guarded(() => {
-          const {use_temperature, ...values} = result,
-            type = values.type ?? light.type ?? "point",
-            color = typeof values.color === "string" ? values.color : values.color.toHexString();
-          const next = {
-            ...light,
-            enabled: !!values.enabled,
-            type,
-            color,
-            intensity: values.intensity,
-            range: values.range,
-          };
-          if (use_temperature) next.temperature = values.temperature;
-          else delete next.temperature;
-          if (type === "area") {
-            next.width = values.width;
-            next.height = values.height;
-            next.two_sided = !!values.two_sided;
-          } else {
-            delete next.width;
-            delete next.height;
-            delete next.two_sided;
-          }
-          if (type === "volumetric" || type === "spot") {
-            next.density = values.density;
-            next.anisotropy = values.anisotropy;
-          } else {
-            delete next.density;
-            delete next.anisotropy;
-          }
-          if (type === "spot") {
-            next.inner_angle = values.inner_angle;
-            next.outer_angle = values.outer_angle;
-            next.shadows = !!values.shadows;
-          } else {
-            delete next.inner_angle;
-            delete next.outer_angle;
-            delete next.shadows;
-          }
-          saveNode(node, "lattice_light", next, "编辑 Lattice 光源");
-          this.hide();
-        })();
-      },
-    });
-    const oldDelete = lightDialog.delete;
-    lightDialog.delete = function () { colorpicker.delete(); oldDelete.call(this); };
-    lightDialog.show();
+    if (Project) Project.saved = false;
+    for (const node of elements || []) if (isLatticeLightNode(node)) updateLightWireframes();
+    if (!Project) return;
+    try {
+      validate(capture());
+      latticePanelValidationError = "";
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (message !== latticePanelValidationError) {
+        latticePanelValidationError = message;
+        Blockbench.showQuickMessage("Lattice 校验：" + message, 4000);
+      }
+    }
   }
-  function addLight() {
-    stopPreview();
-    validate(capture());
-    const parent = Group.first_selected;
-    const objects = [];
-    Undo.initEdit({elements: objects, outliner: true});
-    const light = new Locator({name: "light", position: parent?.origin.slice() ?? [0, 0, 0],
-      lattice_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
-      .addTo(parent || "root").init();
-    objects.push(light);
-    light.select();
-    Undo.finishEdit("放置 Lattice 光源");
-    Project.saved = false;
-    editLight();
+  const LIGHT_FORM_FIELDS = {
+    enabled: {label: "启用", type: "checkbox", value: true},
+    type: {label: "光源类型", type: "select", value: "point", options: {
+      point: "点光源", area: "矩形面光源", volumetric: "球形体积光", spot: "聚光灯"}},
+    color: {label: "颜色 / HEX", type: "color", value: "#ffffff"},
+    use_temperature: {label: "使用色温（覆盖颜色）", type: "checkbox", value: false},
+    temperature: {label: "色温（K）", type: "number", value: 6500, min: 1000, max: 40000,
+      condition: (form) => !!form?.use_temperature},
+    intensity: {label: "强度", type: "number", value: 4, min: 0, max: 1e6},
+    range: {label: "作用半径（像素，16 = 1 方块）", type: "number", value: 256, min: 0.001, max: 1e6},
+    width: {label: "面光宽度（像素）", type: "number", value: 16, min: 0.001, max: 1e6,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    height: {label: "面光高度（像素）", type: "number", value: 16, min: 0.001, max: 1e6,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    two_sided: {label: "面光双面发光（默认局部 +Z）", type: "checkbox", value: false,
+      condition: (form) => (form?.type ?? "point") === "area"},
+    inner_angle: {label: "聚光内半角 / °（0–外半角，默认 15）", type: "number", value: 15, min: 0, max: 89,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    outer_angle: {label: "聚光外半角 / °（>0 且 <90，默认 25）", type: "number", value: 25, min: 0.001, max: 89,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    shadows: {label: "聚光灯投射模型阴影（默认开启，零旋转朝局部 +Z）", type: "checkbox", value: true,
+      condition: (form) => (form?.type ?? "point") === "spot"},
+    density: {label: "介质密度（每方块，体积光 / 聚光）", type: "number", value: 0.08, min: 0, max: 100,
+      condition: (form) => ["volumetric", "spot"].includes(form?.type ?? "point")},
+    anisotropy: {label: "介质散射各向异性（体积光 / 聚光）", type: "number", value: 0, min: -0.9, max: 0.9,
+      condition: (form) => ["volumetric", "spot"].includes(form?.type ?? "point")},
+  };
+  const EMITTER_FORM_FIELDS = {
+    enabled: {label: "启用", type: "checkbox", value: true},
+    rate: {label: "每秒发射数量", type: "number", value: 20, min: 0, max: 10000},
+    max_particles: {label: "最大存活数", type: "number", value: 256, min: 1, max: 4096},
+    space: {label: "粒子运动空间", type: "select", value: "world", options: {
+      world: "发射后独立运动", local: "跟随粒子源"}},
+    texture: {label: "游戏粒子纹理资源 ID", type: "text", value: ""},
+    lifetime: {label: "寿命（秒）", type: "number", value: 1, min: 0.01, max: 60},
+    speed: {label: "速度（像素/秒）", type: "number", value: 8, min: 0, max: 10000},
+    spread: {label: "喷射锥半角（度，+Y 方向）", type: "number", value: 15, min: 0, max: 180},
+    size: {label: "粒子尺寸（像素）", type: "number", value: 1, min: 0.01, max: 256},
+    color: {label: "颜色 / 调色板（也可输入 HEX）", type: "color", value: "#ff8844"},
+    gravity: {label: "加速度（像素/秒²）", type: "vector", dimensions: 3, value: [0, 0, 0]},
+  };
+  // Nested native InputForm inside one outer form bar. Registered through the
+  // native FormElement type registry, used by the element panel properties.
+  function nestedFormValueKey(key, value) {
+    if (value && typeof value === "object") {
+      if (typeof value.toHexString === "function")
+        return value.toHexString().toLowerCase();
+      if (Array.isArray(value) || typeof value === "object") {
+        try {
+          return JSON.stringify(value);
+        } catch {
+          return String(value);
+        }
+      }
+    }
+    if (key === "color" && typeof value === "string")
+      return value.toLowerCase();
+    return value;
   }
-  let emitterDialog;
-  function editEmitter() {
-    const node = Locator.selected?.find((l) => l.lattice_emitter?.particle);
-    if (!node) throw Error("请先选中 Lattice 粒子源定位点。");
-    stopPreview();
-    validate(capture());
-    const e = node.lattice_emitter,
-      p = e.particle || {};
-    emitterDialog?.hide();
-    emitterDialog?.delete();
-    const colorpicker = new ColorPicker({
-      id: "kasuga_particle_color",
-      name: "粒子颜色",
-      private: true,
-      palette: true,
-      value: p.color ?? "#ff8844",
-    });
-    colorpicker.jq.spectrum("option", "showAlpha", false);
-    colorpicker.jq.spectrum(
-      "option",
-      "containerClassName",
-      "kasuga-particle-palette",
+  function nestedFormSnapshot(result) {
+    return Object.fromEntries(
+      Object.entries(result || {}).map(([key, value]) => [
+        key,
+        nestedFormValueKey(key, value),
+      ]),
     );
+  }
+  const LatticeFieldsInput = typeof FormElement !== "undefined"
+    ? class LatticeFieldsInput extends FormElement {
+        build(bar) {
+          super.build(bar);
+          bar.classList.add("full_width_dialog_bar");
+          this.pendingChangedKeys = null;
+          this.nested = new InputForm(this.options.fields || {});
+          if (this.options.setupPicker) this.options.setupPicker(this.nested);
+          this.nested.node.classList.add("lattice-element-fields");
+          this.baselineSnapshot = nestedFormSnapshot(this.nested.getResult());
+          this.nested.on("input", ({ changed_keys: changedKeys }) => {
+            const result = this.nested.getResult();
+            const snapshot = nestedFormSnapshot(result);
+            const baseline = this.baselineSnapshot;
+            let changed = [];
+            if (baseline) {
+              for (const key of Object.keys(snapshot)) {
+                if (
+                  !Object.prototype.hasOwnProperty.call(baseline, key) ||
+                  baseline[key] !== snapshot[key]
+                )
+                  changed.push(key);
+              }
+            } else if (Array.isArray(changedKeys)) {
+              changed = changedKeys.slice();
+            }
+            this.pendingChangedKeys = changed;
+            try {
+              this.change();
+            } finally {
+              this.pendingChangedKeys = null;
+              this.baselineSnapshot = snapshot;
+            }
+          });
+          bar.append(this.nested.node);
+        }
+        getValue() {
+          if (!this.nested) return {};
+          const result = this.nested.getResult();
+          if (!Array.isArray(this.pendingChangedKeys)) return result;
+          const patch = {};
+          for (const key of this.pendingChangedKeys)
+            if (Object.prototype.hasOwnProperty.call(result, key))
+              patch[key] = result[key];
+          Object.defineProperty(patch, LATTICE_FORM_PATCH, {
+            value: true,
+            enumerable: false,
+          });
+          return patch;
+        }
+        setValue(value) {
+          if (!this.nested) return;
+          this.nested.setValues((this.options.mapIn || (v => v))(value), false);
+          this.nested.updateValues({cause: "update_value"});
+          this.baselineSnapshot = nestedFormSnapshot(this.nested.getResult());
+        }
+        delete() {
+          if (this.nested) this.nested.delete();
+          this.nested = null;
+          this.pendingChangedKeys = null;
+          this.baselineSnapshot = null;
+        }
+      }
+    : null;
+  if (typeof FormElement !== "undefined" && FormElement.registerType && LatticeFieldsInput)
+    FormElement.registerType("lattice_fields", LatticeFieldsInput);
+  let particlePaletteObserver = null;
+  function setupParticleColorPalette(form) {
+    const colorpicker = form?.form_data?.color?.colorpicker;
+    if (!colorpicker || !colorpicker.jq || !colorpicker.jq.spectrum) return;
+    colorpicker.jq.spectrum("option", "showAlpha", false);
+    colorpicker.jq.spectrum("option", "showPalette", true);
+    colorpicker.jq.spectrum("option", "containerClassName", "lattice-particle-palette");
     colorpicker.jq.spectrum("option", "palette", [
       ["#ffffff", "#aaaaaa", "#333333", "#ff8844", "#ff4444", "#ffdd55"],
       ["#55dd88", "#22aaff", "#6666ff", "#aa55ff", "#ff55cc", "#88eeee"],
     ]);
     const paletteNode = colorpicker.jq
       .spectrum("container")[0]
-      .querySelector(".sp-palette");
+      ?.querySelector(".sp-palette");
+    if (!paletteNode) return;
+    if (particlePaletteObserver) particlePaletteObserver.disconnect();
     const flattenPalette = () => {
       const swatches = [...paletteNode.querySelectorAll(".sp-thumb-el")];
       if (swatches.every((swatch) => swatch.parentNode === paletteNode)) return;
@@ -9309,115 +10094,23 @@
         }),
       );
     };
-    const paletteObserver = new MutationObserver(flattenPalette);
-    paletteObserver.observe(paletteNode, { childList: true });
+    particlePaletteObserver = new MutationObserver(flattenPalette);
+    particlePaletteObserver.observe(paletteNode, { childList: true });
     flattenPalette();
-    emitterDialog = new Dialog({
-      id: "kasuga_emitter",
-      title: `粒子源 · ${node.name}`,
-      form: {
-        enabled: {
-          label: "启用",
-          type: "checkbox",
-          value: e.enabled !== false,
-        },
-        rate: {
-          label: "每秒发射数量",
-          type: "number",
-          value: e.rate ?? 20,
-          min: 0,
-          max: 10000,
-        },
-        max_particles: {
-          label: "最大存活数",
-          type: "number",
-          value: e.max_particles ?? 256,
-          min: 1,
-          max: 4096,
-        },
-        space: {
-          label: "粒子运动空间",
-          type: "select",
-          options: { world: "发射后独立运动", local: "跟随粒子源" },
-          value: e.space ?? "world",
-        },
-        texture: {
-          label: "游戏粒子纹理资源 ID",
-          type: "text",
-          value: p.texture ?? "",
-        },
-        lifetime: {
-          label: "寿命（秒）",
-          type: "number",
-          value: p.lifetime ?? 1,
-          min: 0.01,
-          max: 60,
-        },
-        speed: {
-          label: "速度（像素/秒）",
-          type: "number",
-          value: p.speed ?? 8,
-          min: 0,
-          max: 10000,
-        },
-        spread: {
-          label: "喷射锥半角（度，+Y 方向）",
-          type: "number",
-          value: p.spread ?? 15,
-          min: 0,
-          max: 180,
-        },
-        size: {
-          label: "粒子尺寸（像素）",
-          type: "number",
-          value: p.size ?? 1,
-          min: 0.01,
-          max: 256,
-        },
-        color: {
-          label: "颜色 / 调色板（也可输入 HEX）",
-          type: "color",
-          colorpicker,
-          value: p.color ?? "#ff8844",
-        },
-        gravity: {
-          label: "加速度（像素/秒²）",
-          type: "vector",
-          dimensions: 3,
-          value: p.gravity ?? [0, 0, 0],
-        },
-      },
-      onConfirm(result) {
-        guarded(() => {
-          const { enabled, rate, max_particles, space, ...particle } = result;
-          particle.color =
-            typeof particle.color === "string"
-              ? particle.color
-              : particle.color.toHexString();
-          saveNode(
-            node,
-            "lattice_emitter",
-            {
-              ...e,
-              enabled,
-              rate,
-              max_particles,
-              space,
-              particle: { ...p, ...particle },
-            },
-            "编辑 Lattice 粒子源",
-          );
-          this.hide();
-        })();
-      },
-    });
-    const oldDelete = emitterDialog.delete;
-    emitterDialog.delete = function () {
-      paletteObserver.disconnect();
-      colorpicker.delete();
-      oldDelete.call(this);
-    };
-    emitterDialog.show();
+  }
+  function addLight() {
+    stopPreview();
+    validate(capture());
+    const parent = Group.first_selected;
+    const objects = [];
+    Undo.initEdit({elements: objects, outliner: true});
+    const light = new Locator({name: "light", position: parent?.origin.slice() ?? [0, 0, 0],
+      lattice_light: {type: "point", enabled: true, color: "#ffffff", intensity: 4, range: 256}})
+      .addTo(parent || "root").init();
+    objects.push(light);
+    light.select();
+    Undo.finishEdit("添加Lattice光源");
+    Project.saved = false;
   }
   function addEmitter() {
     stopPreview();
@@ -9447,9 +10140,10 @@
       .init();
     l.select();
     objects.push(l);
-    Undo.finishEdit("新增 Lattice 粒子源");
-    editEmitter();
+    Undo.finishEdit("添加Lattice粒子源");
+    Project.saved = false;
   }
+
   function editJson() {
     stopPreview();
     const node = Group.first_selected || Locator.selected?.[0];
@@ -9457,7 +10151,7 @@
     const property =
       node instanceof Group ? "lattice_components" : node.lattice_light?.type ? "lattice_light" : "lattice_emitter";
     new Dialog({
-      id: "kasuga_json",
+      id: "lattice_json",
       title: "组件 JSON",
       form: {
         json: {
@@ -10044,15 +10738,25 @@
     target.on(event, callback);
     listeners.push(() => target.removeListener(event, callback));
   }
-  Plugin.register("kasuga_model_components", {
+  Plugin.register("lattice_model_components", {
     title: "Lattice Model Components",
     author: "Lattice contributors",
     description:
       "Lattice：骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
+    about:
+      "Lattice Model Components：在 Blockbench 中编辑与预览 Lattice 模型扩展，包含 lib IK、物理骨骼、粒子源、光源与本地保存自动同步。\n\n" +
+      "IK、物理与同步设置位于 LATTICE 侧栏；粒子源与光源参数位于原生“元素”面板。\n" +
+      "当前版本 0.5.0；最低支持 Blockbench 5.1.0，开发验证使用 Blockbench 5.1.0 与 5.2.4。\n\n" +
+      "本插件为单文件脚本，可通过 Blockbench 的“从文件加载插件”安装；文件名需与插件 id lattice_model_components 对应。",
     icon: "account_tree",
     version: "0.5.0",
-    min_version: "4.12.0",
+    min_version: "5.1.0",
     variant: "both",
+    repository: "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
+    website: "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
+    bug_tracker:
+      "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin/issues",
+    contributors: ["LingshijunRenzy"],
     tags: [
       "Minecraft: Java Edition",
       "Minecraft: Bedrock Edition",
@@ -10062,6 +10766,31 @@
       if (actions.length) return;
       originalJavaLocators = Formats.java_block.locators;
       Formats.java_block.locators = true;
+      // Let the outliner's sidebar splitter resize the transform/element panel
+      // group through the native resizable_static_height_panels drag path.
+      if (Interface.Panels.transform) {
+        const transformPanel = Interface.Panels.transform;
+        const wasTransformResizable = transformPanel.resizable;
+        transformPanel.resizable = true;
+        listeners.push(() => {
+          transformPanel.resizable = wasTransformResizable;
+        });
+        // Heal a stale user-fixed outliner height (persisted by drags made under
+        // older plugin builds): while the transform group itself is not fixed,
+        // the growable outliner must keep absorbing the remaining sidebar space,
+        // otherwise the native margin-top:auto leaves a dead gap under the
+        // element panel.
+        const outlinerPanel = Interface.Panels.outliner;
+        if (
+          outlinerPanel &&
+          outlinerPanel.position_data.fixed_height &&
+          !transformPanel.position_data.fixed_height
+        ) {
+          outlinerPanel.position_data.fixed_height = false;
+          outlinerPanel.update();
+          if (typeof updateInterfacePanels === "function") updateInterfacePanels();
+        }
+      }
       properties.push(
         new Property(Group, "object", "lattice_components", {
           default: () => ({}),
@@ -10070,8 +10799,37 @@
         new Property(Group, "object", "lattice_bone", { default: () => ({}) }),
         new Property(Locator, "object", "lattice_emitter", {
           default: () => ({}),
+          merge: mergeLatticeEmitterProperty,
+          condition: latticeEmitterPanelCondition,
+          inputs: {
+            element_panel: {
+              input: {
+                type: "lattice_fields",
+                full_width: true,
+                fields: EMITTER_FORM_FIELDS,
+                mapIn: latticeEmitterFormValues,
+                setupPicker: setupParticleColorPalette,
+              },
+              onChange: (value, elements) => latticePanelEdited(elements),
+            },
+          },
         }),
-        new Property(Locator, "object", "lattice_light", {default: () => ({})}),
+        new Property(Locator, "object", "lattice_light", {
+          default: () => ({}),
+          merge: mergeLatticeLightProperty,
+          condition: latticeLightPanelCondition,
+          inputs: {
+            element_panel: {
+              input: {
+                type: "lattice_fields",
+                full_width: true,
+                fields: LIGHT_FORM_FIELDS,
+                mapIn: latticeLightFormValues,
+              },
+              onChange: (value, elements) => latticePanelEdited(elements),
+            },
+          },
+        }),
       );
       startLiveSyncService();
       installConfigUI();
@@ -10088,20 +10846,15 @@
         }
       });
       for (const [id, name, icon, fn] of [
-        ["kasuga_ik", "Lattice：编辑 IK", "account_tree", editIk],
         [
-          "kasuga_physics",
+          "lattice_physics",
           "Lattice：编辑物理骨骼",
           "sports_baseball",
           editPhysics,
         ],
-        ["kasuga_add_emitter", "Lattice：新增粒子源", "flare", addEmitter],
-        ["kasuga_edit_emitter", "Lattice：编辑粒子源", "tune", editEmitter],
-        ["kasuga_add_light", "Lattice：放置光源", "lightbulb", addLight],
-        ["kasuga_edit_light", "Lattice：编辑光源", "tune", editLight],
-        ["kasuga_component_json", "Lattice：组件 JSON", "code", editJson],
+        ["lattice_component_json", "Lattice：组件 JSON", "code", editJson],
         [
-          "kasuga_preview",
+          "lattice_preview",
           "Lattice：开始 / 停止预览",
           "play_arrow",
           startPreview,
@@ -10115,6 +10868,29 @@
         });
         actions.push(action);
         MenuBar.addAction(action, "tools");
+      }
+      // Adding lights and emitters lives in the outliner "添加元素" dropdown
+      // (the native add_element side menu); editing uses the native element panel.
+      const addElementMenu = BarItems.add_element?.side_menu;
+      for (const [id, name, icon, fn] of [
+        ["lattice_add_emitter", "添加Lattice粒子源", "flare", addEmitter],
+        ["lattice_add_light", "添加Lattice光源", "lightbulb", addLight],
+      ]) {
+        const action = new Action(id, {
+          name,
+          icon,
+          category: "edit",
+          condition: () => !!Project && Format.locators && Modes.edit,
+          click: guarded(fn),
+        });
+        actions.push(action);
+        if (addElementMenu) {
+          addElementMenu.addAction(action);
+          listeners.push(() => {
+            const index = addElementMenu.structure.indexOf(action);
+            if (index >= 0) addElementMenu.structure.splice(index, 1);
+          });
+        }
       }
       for (const [id, kind] of [
         ["project", "bbmodel"],
@@ -10165,6 +10941,7 @@
           if (preview && !preview.libIk && !preview.manual && !(Animator.open && Timeline.playing)) preview.tick();
           if (!preview?.libIk) updateEditor();
           updateIkArrows();
+          updateLightWireframes();
         }),
       );
       listen(
@@ -10187,7 +10964,7 @@
         if (!preview?.libIk) stopPreview();
       });
       // Available for console diagnostics and repeatable real-host smoke tests; not persisted.
-      window.KasugaModelComponents = {
+      window.LatticeModelComponents = {
         ...api,
         capture,
         startPreview,
@@ -10195,14 +10972,14 @@
         hydrate,
         exportModel,
         addLight,
-        editLight,
+        addEmitter,
         enterConfigMode,
         refreshConfig,
         createLibIk, commitLibIk, renderLibIk,
         updateIkArrows, clearIkArrows,
+        updateLightWireframes, clearLightWireframes,
         beginBonePick,
         commitConfig,
-        syncToGame,
         get configPanel() {
           return configPanel;
         },
@@ -10231,12 +11008,6 @@
       disposeCoordinateToolbars();
       destroyLibIkUI();
       disposeLibIkBar();
-      lightDialog?.hide();
-      lightDialog?.delete();
-      lightDialog = null;
-      emitterDialog?.hide();
-      emitterDialog?.delete();
-      emitterDialog = null;
       endDrag(false);
       picking = null;
       modes.splice(0).forEach((mode) => {
@@ -10245,7 +11016,20 @@
         if (Keybinds.extra[mode.id] === mode) delete Keybinds.extra[mode.id];
       });
       disposeEditor();
+      const attachedHost = configPanel?.attached_to && Interface.Panels[configPanel.attached_to];
+      const attachedWasOpen = !!(
+        configPanel && attachedHost && attachedHost.open_attached_panel === configPanel
+      );
+      const attachedPanelId = configPanel?.id;
       configPanel?.delete();
+      if (attachedWasOpen && attachedHost) {
+        // delete() -> updateInterfacePanels() resets the host's selected tab
+        // because the panel is briefly missing. Restore the id in the persisted
+        // mode position data so the newly created panel is selected on load,
+        // even when the file is re-executed in a fresh closure (dev reload).
+        attachedHost.position_data.open_tab = attachedPanelId;
+        attachedHost.customizePosition();
+      }
       configPanel = null;
       libIkPreviewInput = null;
       configDisposers
@@ -10255,10 +11039,32 @@
       stopPreview();
       listeners.splice(0).forEach((dispose) => dispose());
       clearIkArrows();
+      clearLightWireframes();
       Formats.java_block.locators = originalJavaLocators;
       actions.splice(0).forEach((action) => action.delete());
       properties.splice(0).forEach((property) => property.delete());
-      delete window.KasugaModelComponents;
+      if (particlePaletteObserver) {
+        try {
+          particlePaletteObserver.disconnect();
+        } catch {}
+        particlePaletteObserver = null;
+      }
+      if (
+        typeof FormElement !== "undefined" &&
+        FormElement.types &&
+        LatticeFieldsInput &&
+        FormElement.types.lattice_fields === LatticeFieldsInput
+      )
+        delete FormElement.types.lattice_fields;
+      if (typeof Blockbench !== "undefined" && typeof Blockbench.dispatchEvent === "function") {
+        try {
+          Blockbench.dispatchEvent("register_element_type", {
+            id: "lattice_unload",
+            constructor: null,
+          });
+        } catch {}
+      }
+      delete window.LatticeModelComponents;
     },
   });
 })();

@@ -15,7 +15,7 @@ const toolFiles = [
   "tools/agent-browser/server.cjs",
   "tools/agent-browser/web.cjs",
   "tools/agent-browser/harness.cjs",
-  "tools/examples/kasuga-panel-smoke.cjs",
+  "tools/examples/lattice-panel-smoke.cjs",
 ];
 
 test("agent-browser tool scripts pass node --check", () => {
@@ -71,6 +71,9 @@ test("parseArgs accepts positional script and mixed flag forms", () => {
   assert.equal(opts.out, "build/x");
   assert.equal(opts.ref, "v5.2.4");
   assert.equal(opts.repo, "https://example.test/blockbench.git");
+  assert.equal(parseArgs(["run", "x.cjs", "--no-plugin"]).noPlugin, true);
+  assert.equal(parseArgs(["run", "x.cjs", "--keep-server"]).keepServer, true);
+  assert.equal(parseArgs(["run", "x.cjs", "--no-plugin=false"]).noPlugin, false);
   assert.throws(() => parseArgs(["run", "x.cjs", "--unknown"]), /Unknown option/);
   assert.throws(() => parseArgs(["run", "x.cjs", "--port"]), /Missing value/);
 });
@@ -369,6 +372,6 @@ test("explicit local source override skips cloning", () => {
 });
 
 test("example script exports a function", () => {
-  const example = require("../tools/examples/kasuga-panel-smoke.cjs");
+  const example = require("../tools/examples/lattice-panel-smoke.cjs");
   assert.equal(typeof example, "function");
 });

@@ -10,7 +10,7 @@ const buildRoot = path.resolve(
 const runtimeDir = path.join(buildRoot, "runtime");
 const serverStateFile = path.join(runtimeDir, "server.json");
 const serverLogFile = path.join(runtimeDir, "server.log");
-const defaultPluginPath = path.join(repoRoot, "kasuga_model_components.js");
+const defaultPluginPath = path.join(repoRoot, "lattice_model_components.js");
 
 const DEFAULT_BLOCKBENCH_REPO_URL = "https://github.com/JannisX11/blockbench.git";
 const DEFAULT_BLOCKBENCH_REF = "v5.2.4";

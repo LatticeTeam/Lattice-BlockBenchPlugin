@@ -1,12 +1,12 @@
 # A 阶段插件交付报告
 
-> 历史说明：本报告记录 A 阶段交付（提交 09ee913）。Lattice 协议改名后，文中当前协议键已标注为新名 `lattice` / `lattice_bone` / `Project.lattice_metadata`；旧报告中的 `kasuga_lib` / `kasuga_bone` / `Project.kasuga_metadata` 已停用。
+> 历史说明：本报告记录 A 阶段交付（提交 09ee913）。Lattice 协议改名后，文中当前协议键已标注为新名 `lattice` / `lattice_bone` / `Project.lattice_metadata`；旧报告中的旧版协议键已停用。
 
 插件侧 A 阶段已完成，本地提交 09ee913；没有修改 lib、版本号，也没有 push 或开 PR。真实宿主交互与游戏联调仍待相应环境验收。
 
 ## 实现位置
 
-| 函数 / 入口 | kasuga_model_components.js 行号 | 结果 |
+| 函数 / 入口 | lattice_model_components.js 行号 | 结果 |
 |---|---:|---|
 | collectIkChain | 82 | 从独立 tip 向 base 收集祖先，再反转为关节顺序 |
 | createIkAsset / roleBindings | 96 / 109 | 完整六关节新 schema；role 到 Group UUID 映射 |
@@ -30,7 +30,7 @@ UI 使用原生表单语义、关联 label、fieldset/legend、提交校验和�
 | 检查 | 结果 |
 |---|---|
 | npm test | 23 个测试，23 通过，0 失败 |
-| node --check kasuga_model_components.js | 通过 |
+| node --check lattice_model_components.js | 通过 |
 | git diff --check | 通过 |
 | npm run test:host | 未运行：当前仓库无 Playwright，指定只读 Blockbench 源码目录无 dist 网页构建，127.0.0.1:8794 无服务；Chrome 可执行文件存在 |
 

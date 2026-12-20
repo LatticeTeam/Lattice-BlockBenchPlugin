@@ -170,9 +170,9 @@ async function openBlockbenchPage(context, {
 
 async function loadPlugin(page, {
   pluginPath = defaultPluginPath,
-  pluginId = "kasuga_model_components",
+  pluginId = "lattice_model_components",
   diagnostics,
-  expectGlobal = pluginId === "kasuga_model_components" ? "KasugaModelComponents" : null,
+  expectGlobal = pluginId === "lattice_model_components" ? "LatticeModelComponents" : null,
 } = {}) {
   const resolved = path.resolve(pluginPath);
   if (!fs.existsSync(resolved)) throw Error(`Plugin file not found: ${resolved}`);

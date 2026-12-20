@@ -6,8 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const assert = require("node:assert/strict");
-const fast = process.env.KASUGA_TUTORIAL_FAST === "1";
-const output = path.resolve(process.env.KASUGA_TUTORIAL_OUTPUT || "build/reports/tutorial");
+const fast = process.env.LATTICE_TUTORIAL_FAST === "1";
+const output = path.resolve(process.env.LATTICE_TUTORIAL_OUTPUT || "build/reports/tutorial");
 const run = (file, args) => execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const duration = (file) => Number(run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file]));
 const steps = [
@@ -25,7 +25,7 @@ const steps = [
 (async () => {
   fs.mkdirSync(output, { recursive: true });
   const recording = fs.mkdtempSync(path.join(output, "frames-"));
-  const voice = fast ? "off" : process.env.KASUGA_TUTORIAL_VOICE || (process.platform === "darwin" ? "Tingting" : "off");
+  const voice = fast ? "off" : process.env.LATTICE_TUTORIAL_VOICE || (process.platform === "darwin" ? "Tingting" : "off");
   const audio = [];
   for (let i = 0; i < steps.length; i++) {
     if (voice === "off") { audio.push(null); continue; }
@@ -56,7 +56,7 @@ const steps = [
     if (modifiers) await page.keyboard.up(modifiers);
     await pause(450);
   };
-  const action = (id) => page.locator(`#panel_kasuga_components [data-action="${id}"]`);
+  const action = (id) => page.locator(`#panel_lattice_model_components [data-action="${id}"]`);
   // Resolve each row from the rendered name; use the native outliner for teaching selection.
   const selectBone = async (name, modifier) => {
     const id = await page.evaluate((name) => Group.all.find((g) => g.name === name).uuid, name);
@@ -80,7 +80,7 @@ const steps = [
     await page.goto(process.env.BLOCKBENCH_URL || "http://127.0.0.1:8794/");
     await page.waitForFunction(() => typeof Codecs !== "undefined");
     await page.evaluate(async () => { if (Plugins.loading_promise) await Plugins.loading_promise; });
-    await page.evaluate(async (content) => new Plugin().loadFromFile({ path: "kasuga_model_components.js", name: "kasuga_model_components.js", content }, true), fs.readFileSync(path.join(__dirname, "../kasuga_model_components.js"), "utf8"));
+    await page.evaluate(async (content) => new Plugin().loadFromFile({ path: "lattice_model_components.js", name: "lattice_model_components.js", content }, true), fs.readFileSync(path.join(__dirname, "../lattice_model_components.js"), "utf8"));
     // Start with the bundled geometry but no IK/physics, leaving the original fixture untouched.
     const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "../examples/rig.bbmodel"), "utf8"));
     for (const group of fixture.groups) {
@@ -129,11 +129,11 @@ const steps = [
       await click(page.locator('#mode_selector li').filter({ hasText: 'IK 配置模式' }));
     });
     await chapter(2, async () => {
-      const text = await page.locator("#panel_kasuga_components").textContent();
+      const text = await page.locator("#panel_lattice_model_components").textContent();
       assert.ok(/IK 配置/.test(text), "IK mode panel missing");
       assert.ok(!/legacy IK|目标骨骼|链根骨骼|一键创建 IK 目标|菱形闭环/.test(text),
         "legacy IK UI must be removed from IK mode");
-      await page.evaluate(() => KasugaModelComponents.createLibIk());
+      await page.evaluate(() => LatticeModelComponents.createLibIk());
       assert.ok(await page.evaluate(() => Dialog.open?.title?.includes("新建 lib IK")), "lib IK create dialog missing");
       await page.evaluate(() => {
         const byName = (name) => Group.all.find((g) => g.name === name);
@@ -145,16 +145,16 @@ const steps = [
     });
     await chapter(3, async () => {
       await page.evaluate(() => {
-        const input = document.getElementById("kasuga-lib-ik-preview");
+        const input = document.getElementById("lattice-lib-ik-preview");
         if (!input) throw Error("lib IK preview toggle missing");
         input.checked = true;
         input.onchange();
       });
       await pause(1600);
-      assert.ok(await page.evaluate(() => KasugaModelComponents.preview?.libIk), "lib IK preview did not start");
+      assert.ok(await page.evaluate(() => LatticeModelComponents.preview?.libIk), "lib IK preview did not start");
     });
     await chapter(4, async () => {
-      await page.evaluate(() => KasugaModelComponents.stopPreview());
+      await page.evaluate(() => LatticeModelComponents.stopPreview());
       await selectBone("tail");
       await click(action("physics-mode"));
       await click(action("enable-physics"));
@@ -184,12 +184,10 @@ const steps = [
     await chapter(7, async () => {
       const id = await page.evaluate(() => Locator.all.find((l) => l.name === "exhaust").uuid);
       await click(page.locator(`#panel_outliner [id="${id}"] > .outliner_object`));
-      await click(page.locator('#menu_bar > li').filter({ hasText: /工具/ }));
-      await click(page.locator('.contextMenu li[menu_item="kasuga_edit_emitter"]'));
-      await click(page.locator('#kasuga_emitter .form_bar_color .sp-replacer'));
+      // The emitter color now lives in the native element panel.
+      await click(page.locator('#panel_element .form_bar_locator__lattice_emitter .sp-replacer'));
       await click(page.locator('.sp-container:visible .sp-thumb-el[data-color="rgb(255, 85, 204)"]'));
       await click(page.locator('.sp-container:visible .sp-choose'));
-      await click(page.locator('#kasuga_emitter .confirm_btn'));
       await click(action("preview"));
     });
     await chapter(8, async () => {
@@ -213,7 +211,7 @@ const steps = [
     await cdp.send("Page.stopScreencast");
   } catch (error) {
     await page.screenshot({ path: path.join(output, "failure.png") });
-    console.error(await page.evaluate(() => ({ status: document.querySelector('.kasuga-status')?.textContent, mode: typeof Modes === "undefined" ? null : Modes.id })));
+    console.error(await page.evaluate(() => ({ status: document.querySelector('.lattice-status')?.textContent, mode: typeof Modes === "undefined" ? null : Modes.id })));
     throw error;
   } finally {
     await browser.close();

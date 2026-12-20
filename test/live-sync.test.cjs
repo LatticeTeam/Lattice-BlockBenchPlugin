@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const crypto = require("node:crypto");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 
 function liveRequest(port, method, route, options = {}) {
   const { headers = {}, body, omitProtocol = false, timeout = 10000 } = options;
@@ -581,6 +581,175 @@ test("port conflicts are readable and never auto-increment; pid sweep and limits
   }
 });
 
+test("net fallback server serves full live protocol when plugin require lacks http", async () => {
+  const net = require("node:net");
+  const pack = makePack("net-fallback");
+  const { server, port } = await startServer({ http: false, net });
+  try {
+    const missingProtocol = await liveRequest(port, "GET", "/api/v1/events?connectionId=x&since=0&wait=0", {
+      omitProtocol: true,
+    });
+    assert.equal(missingProtocol.status, 400);
+    const badHost = await liveRequest(port, "POST", "/api/v1/connect", {
+      headers: { Host: "evil.example:48721" },
+      body: connectBody(pack),
+    });
+    assert.equal(badHost.status, 403);
+    const origin = await liveRequest(port, "POST", "/api/v1/connect", {
+      headers: { Origin: "http://evil.example" },
+      body: connectBody(pack),
+    });
+    assert.equal(origin.status, 403);
+    const badContentType = await liveRequest(port, "POST", "/api/v1/connect", {
+      headers: { "Content-Type": "text/plain" },
+      body: connectBody(pack),
+    });
+    assert.equal(badContentType.status, 400);
+    const badJson = await liveRequest(port, "POST", "/api/v1/connect", { body: "{bad" });
+    assert.equal(badJson.status, 400);
+
+    const connect = await liveRequest(port, "POST", "/api/v1/connect", { body: connectBody(pack) });
+    assert.equal(connect.status, 200, connect.text);
+    assert.equal(connect.body.ok, true);
+    const connectionId = connect.body.connectionId;
+
+    const emptyEvents = await liveRequest(
+      port,
+      "GET",
+      `/api/v1/events?connectionId=${connectionId}&since=0&wait=0`,
+    );
+    assert.equal(emptyEvents.status, 200);
+    assert.deepEqual(emptyEvents.body.events, []);
+
+    const poll = liveRequest(
+      port,
+      "GET",
+      `/api/v1/events?connectionId=${connectionId}&since=0&wait=5000`,
+      { timeout: 3000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(server.pushPublish(connectionId, "lattice_live:models/net.bbmodel", "gen-1"), true);
+    const polled = await poll;
+    assert.equal(polled.status, 200);
+    const publishEvent = polled.body.events.find((event) => event.type === "publish");
+    assert.equal(publishEvent.resource, "lattice_live:models/net.bbmodel");
+    assert.equal(publishEvent.generation, "gen-1");
+
+    const timed = await liveRequest(
+      port,
+      "GET",
+      `/api/v1/events?connectionId=${connectionId}&since=${publishEvent.seq}&wait=30`,
+    );
+    assert.equal(timed.status, 200);
+    assert.deepEqual(timed.body.events, []);
+
+    const status = await liveRequest(port, "POST", "/api/v1/status", {
+      body: { connectionId, mounted: true, playerInWorld: true, completedReloads: 2 },
+    });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.active, true);
+    assert.equal(server.getConnections()[0].report.mounted, true);
+
+    const oversized = await liveRequest(port, "POST", "/api/v1/status", {
+      body: JSON.stringify({ connectionId, pad: "x".repeat(20000) }),
+    });
+    assert.equal(oversized.status, 400);
+
+    const pending = liveRequest(
+      port,
+      "GET",
+      `/api/v1/events?connectionId=${connectionId}&since=${publishEvent.seq}&wait=5000`,
+      { timeout: 3000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const stopping = server.stop();
+    const flushed = await pending;
+    assert.equal(flushed.status, 200);
+    const detach = flushed.body.events.find((event) => event.type === "detach");
+    assert.ok(detach, JSON.stringify(flushed.body));
+    assert.equal(detach.reason, "plugin-closed");
+    await stopping;
+    assert.equal(server.listening, false);
+  } finally {
+    await server.stop();
+    fs.rmSync(pack.root, { recursive: true, force: true });
+  }
+
+  const holder = net.createServer();
+  await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  const heldPort = holder.address().port;
+  try {
+    const busy = core.createLiveSyncServer({ http: false, net, port: heldPort });
+    const result = await busy.start();
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "EADDRINUSE");
+    assert.match(result.error.message, new RegExp(`端口 ${heldPort} 被占用`));
+    assert.equal(busy.listening, false);
+    await busy.stop();
+  } finally {
+    await new Promise((resolve) => holder.close(resolve));
+  }
+});
+
+test("blockbench scoped fs shape without realpathSync/lstatSync still validates and writes safely", () => {
+  const scopedFs = { ...fs };
+  delete scopedFs.realpathSync;
+  delete scopedFs.lstatSync;
+  const pack = makePack("scoped");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "lattice-outside-"));
+  try {
+    const validated = core.validateLivePackPaths(pack.gameDir, pack.packDir, scopedFs, path);
+    assert.equal(validated.ok, true, JSON.stringify(validated));
+    assert.equal(validated.realPackDir, path.resolve(pack.packDir));
+    const written = core.writeLivePackEx(
+      scopedFs,
+      path,
+      { directory: pack.packDir, resource: "lattice_live:models/scoped.bbmodel" },
+      { meta: { format_version: "5.0" }, name: "scoped" },
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(written.path, "utf8")).name,
+      "scoped",
+    );
+    const modelsDir = path.join(pack.packDir, "assets", "lattice_live", "models");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    fs.symlinkSync(outside, path.join(modelsDir, "escape"));
+    assert.throws(
+      () =>
+        core.writeLivePackEx(
+          scopedFs,
+          path,
+          {
+            directory: pack.packDir,
+            resource: "lattice_live:models/escape/x.bbmodel",
+          },
+          { name: "x" },
+        ),
+      /符号链接/,
+    );
+    fs.mkdirSync(path.join(outside, "resourcepacks", "lattice_live"), {
+      recursive: true,
+    });
+    const escapeGame = path.join(pack.root, "escape_game");
+    fs.mkdirSync(path.join(escapeGame, "resourcepacks"), { recursive: true });
+    fs.symlinkSync(
+      path.join(outside, "resourcepacks", "lattice_live"),
+      path.join(escapeGame, "resourcepacks", "lattice_live"),
+    );
+    const rejected = core.validateLivePackPaths(
+      escapeGame,
+      path.join(escapeGame, "resourcepacks", "lattice_live"),
+      scopedFs,
+      path,
+    );
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.message, /真实路径|符号链接/);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(pack.root, { recursive: true, force: true });
+  }
+});
+
 test("batch pack writes share one marker and report marker resources", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lattice-live-batch-"));
   try {
@@ -883,6 +1052,80 @@ test("session syncs saved projects from disk, auto only after save, batch only e
     await server.stop();
     fs.rmSync(pack.root, { recursive: true, force: true });
     fs.rmSync(pack2.root, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("session binds a service created after startup and rebinds on server replacement", async () => {
+  const packA = makePack("recover-a"),
+    packB = makePack("recover-b"),
+    projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lattice-live-recover-"));
+  const file = projectFile(projectRoot, "recover");
+  const project = makeProject("u-recover", file);
+  let activeServer = null, serverA = null, serverB = null, listenerCalls = 0;
+  const session = core.createLiveSyncSession({
+    getServer: () => activeServer,
+    getProjects: () => [project],
+    getFs: () => fs,
+    getPath: () => path,
+    isDesktop: () => true,
+  });
+  try {
+    // Service failed to start initially (permission dialog denied): session exists but has no server.
+    const before = session.getView();
+    assert.equal(before.server, null);
+    assert.equal(before.connections.length, 0);
+    const failed = session.manualSync(project);
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /本机同步服务未启动/);
+    session.subscribe(() => listenerCalls++);
+
+    // Retrying later creates the real server; the existing session must pick it up.
+    serverA = core.createLiveSyncServer({ port: 0 });
+    const startA = await serverA.start();
+    assert.equal(startA.ok, true);
+    activeServer = serverA;
+    session.refresh();
+    const connectedA = await connectClient(startA.port, packA, { label: "Recovered A" });
+    assert.ok(listenerCalls > 0, "session listener must observe connect events on the late server");
+    const viewA = session.getView();
+    assert.equal(viewA.server.listening, true);
+    assert.equal(viewA.server.port, startA.port);
+    assert.equal(viewA.connections.length, 1);
+    assert.equal(viewA.activeConnection.connectionId, connectedA.connectionId);
+    const manualA = session.manualSync(project);
+    assert.equal(manualA.ok, true, manualA.error);
+    assert.ok(fs.existsSync(path.join(packA.packDir, "assets/lattice_live/models/recover.bbmodel")));
+    const eventsA = await liveRequest(
+      startA.port,
+      "GET",
+      `/api/v1/events?connectionId=${connectedA.connectionId}&since=0&wait=0`,
+    );
+    assert.ok(eventsA.body.events.some((event) =>
+      event.type === "publish" && event.resource === "lattice_live:models/recover.bbmodel"));
+
+    // Replacing the server object must unsubscribe the old one and subscribe the new one.
+    const callsBeforeB = listenerCalls;
+    serverB = core.createLiveSyncServer({ port: 0 });
+    const startB = await serverB.start();
+    assert.equal(startB.ok, true);
+    activeServer = serverB;
+    session.refresh();
+    const connectedB = await connectClient(startB.port, packB, { label: "Recovered B" });
+    assert.ok(listenerCalls > callsBeforeB, "session listener must observe the replacement server");
+    const viewB = session.getView();
+    assert.equal(viewB.server.port, startB.port);
+    assert.equal(viewB.activeConnection.connectionId, connectedB.connectionId);
+    const manualB = session.manualSync(project);
+    assert.equal(manualB.ok, true, manualB.error);
+    assert.ok(fs.existsSync(path.join(packB.packDir, "assets/lattice_live/models/recover.bbmodel")));
+    assert.equal(session.server, serverB);
+  } finally {
+    session.dispose();
+    if (serverA) await serverA.stop();
+    if (serverB) await serverB.stop();
+    fs.rmSync(packA.root, { recursive: true, force: true });
+    fs.rmSync(packB.root, { recursive: true, force: true });
     fs.rmSync(projectRoot, { recursive: true, force: true });
   }
 });

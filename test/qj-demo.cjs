@@ -1,9 +1,9 @@
 /* Private-model integration fixture: source is never changed or added to Git. */
 const { chromium } = require('playwright');
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
-const source = process.env.KASUGA_QJ_SOURCE || process.argv[2];
-if (!source) throw Error('Set KASUGA_QJ_SOURCE to the QJ bbmodel');
-const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-demo');
+const source = process.env.LATTICE_QJ_SOURCE || process.argv[2];
+if (!source) throw Error('Set LATTICE_QJ_SOURCE to the QJ bbmodel');
+const output = path.resolve(process.env.LATTICE_QJ_OUTPUT || 'build/reports/qj-demo');
 (async () => {
  fs.mkdirSync(output,{recursive:true});
  const browser = await chromium.launch({executablePath:process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--use-angle=metal','--no-sandbox']});
@@ -13,7 +13,7 @@ const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-de
   await page.goto(process.env.BLOCKBENCH_URL || 'http://127.0.0.1:8794/');
   await page.waitForFunction(()=>typeof Codecs!=='undefined');
   await page.evaluate(async()=>{if(Plugins.loading_promise) await Plugins.loading_promise});
-  await page.evaluate(async content=>new Plugin().loadFromFile({path:'kasuga_model_components.js',name:'kasuga_model_components.js',content},true),fs.readFileSync(path.join(__dirname,'../kasuga_model_components.js'),'utf8'));
+  await page.evaluate(async content=>new Plugin().loadFromFile({path:'lattice_model_components.js',name:'lattice_model_components.js',content},true),fs.readFileSync(path.join(__dirname,'../lattice_model_components.js'),'utf8'));
   await page.evaluate(model=>{
    Codecs.project.load(model,{name:'qj_bogey_main.bbmodel',path:'qj_bogey_main.bbmodel'});
    for(const d of document.querySelectorAll('.dialog_wrapper'))d.style.display='none';
@@ -93,7 +93,7 @@ const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-de
     new Locator({name:`qj_steam_${suffix}`,position:[x,12,70],rotation:[0,0,angle],lattice_emitter:{rate:32,max_particles:128,space:'world',particle:{lifetime:1.2,speed:9,spread:24,size:1.8,color:'#f4f4f4',gravity:[0,10,0]}}}).addTo(parent).init();
    for(const animation of Animation.all.slice())animation.remove();
    const clip=new Animation({name:'qj.running',loop:'loop',length:duration,snapping:fps,animators:tracks}).add();clip.select();
-   Canvas.updateAll();KasugaModelComponents.validate(KasugaModelComponents.capture());
+   Canvas.updateAll();LatticeModelComponents.validate(LatticeModelComponents.capture());
    return {bones:Group.all.length,tracks:Object.keys(tracks).length,model:Codecs.project.compile({raw:true})};
   });
   fs.writeFileSync(path.join(output,'qj_bogey_main.bbmodel'),JSON.stringify(prepared.model));
@@ -102,18 +102,18 @@ const output = path.resolve(process.env.KASUGA_QJ_OUTPUT || 'build/reports/qj-de
    const names=['wheel_group','wheel_group2','wheel_group3','wheel_group4','wheel_group5','pianxingan','yueyanban','qubing','goubei','jiehegan','hebinggan','qj_eccentric_tip','qj_expansion_tip','qj_main_rod_tip','qj_main_crank_pin','qj_combination_tip','qj_union_tip','qj_input_acceleration'];
    const samples=[];Modes.options.animate.select();Animation.all[0].select();
    for(let i=0;i<32;i++) {
-    KasugaModelComponents.stopPreview();Timeline.setTime(i/4);Animator.preview();KasugaModelComponents.startPreview();KasugaModelComponents.preview.tick();
+    LatticeModelComponents.stopPreview();Timeline.setTime(i/4);Animator.preview();LatticeModelComponents.startPreview();LatticeModelComponents.preview.tick();
     Canvas.scene.updateMatrixWorld(true);
     const positions=Object.fromEntries(names.map(name=>{const g=Group.all.find(g=>g.name===name);return[name,g.mesh.getWorldPosition(new THREE.Vector3()).toArray()]}));
     const residuals={eccentric:new THREE.Vector3().fromArray(positions.qj_eccentric_tip).distanceTo(new THREE.Vector3().fromArray(positions.qj_expansion_tip)),combination:new THREE.Vector3().fromArray(positions.qj_combination_tip).distanceTo(new THREE.Vector3().fromArray(positions.qj_union_tip)),main:new THREE.Vector3().fromArray(positions.qj_main_rod_tip).distanceTo(new THREE.Vector3().fromArray(positions.qj_main_crank_pin))};
     samples.push({time:i/4,positions,residuals});
    }
-   KasugaModelComponents.stopPreview();Timeline.setTime(0.5);Animator.preview();KasugaModelComponents.startPreview();return samples;
+   LatticeModelComponents.stopPreview();Timeline.setTime(0.5);Animator.preview();LatticeModelComponents.startPreview();return samples;
   });
   fs.writeFileSync(path.join(output,'blockbench-poses.json'),JSON.stringify(poses,null,2));
   const geometry=await page.evaluate(()=>{
-   KasugaModelComponents.stopPreview();Timeline.setTime(4);Animator.preview();
-   KasugaModelComponents.startPreview();KasugaModelComponents.preview.tick(1/30);
+   LatticeModelComponents.stopPreview();Timeline.setTime(4);Animator.preview();
+   LatticeModelComponents.startPreview();LatticeModelComponents.preview.tick(1/30);
    Canvas.scene.updateMatrixWorld(true);const byBone={};
    for(const e of Outliner.elements.filter(e=>e instanceof Cube||e instanceof Mesh)) {
     if(!e.visibility||e.export===false)continue;

@@ -2,11 +2,11 @@
  * real Lattice config panel/tabs via UI clicks, assert state, and save screenshots.
  *
  * Run:
- *   node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs
+ *   node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs
  */
 const assert = require("node:assert/strict");
 
-module.exports = async function kasugaPanelSmoke(ctx) {
+module.exports = async function latticePanelSmoke(ctx) {
   const { page, shot, writeJson, log } = ctx;
   log("creating a Bedrock project with two bones");
   await page.evaluate(() => {
@@ -46,10 +46,10 @@ module.exports = async function kasugaPanelSmoke(ctx) {
 
   log("switching to IK config mode through the mode selector UI");
   await page.locator("#mode_selector li").filter({ hasText: "IK 配置模式" }).click();
-  const panel = page.locator("#panel_kasuga_components");
+  const panel = page.locator("#panel_lattice_model_components");
   await panel.waitFor({ state: "visible", timeout: 10000 });
   await page.waitForFunction(() =>
-    document.querySelector("#panel_kasuga_components")?.textContent.includes("IK 预览"),
+    document.querySelector("#panel_lattice_model_components")?.textContent.includes("IK 预览"),
   );
   const ikText = await panel.innerText();
   assert.match(ikText, /IK 配置/);
@@ -71,20 +71,31 @@ module.exports = async function kasugaPanelSmoke(ctx) {
   log("switching back to the IK tab");
   await panel.locator('[data-action="ik-mode"]').click();
   await page.waitForFunction(() =>
-    document.querySelector("#panel_kasuga_components")?.textContent.includes("IK 预览"),
+    document.querySelector("#panel_lattice_model_components")?.textContent.includes("IK 预览"),
   );
 
   const actions = await page.evaluate(() =>
     Object.fromEntries(
-      ["kasuga_preview", "kasuga_add_light", "kasuga_edit_light", "kasuga_component_json"].map((id) => [
+      ["lattice_preview", "lattice_add_light", "lattice_add_emitter", "lattice_component_json"].map((id) => [
         id,
         !!BarItems[id],
       ]),
     ),
   );
-  assert.ok(actions.kasuga_preview, "kasuga_preview action missing");
-  assert.ok(actions.kasuga_add_light, "kasuga_add_light action missing");
-  assert.ok(actions.kasuga_edit_light, "kasuga_edit_light action missing");
+  assert.ok(actions.lattice_preview, "lattice_preview action missing");
+  assert.ok(actions.lattice_add_light, "lattice_add_light action missing");
+  assert.ok(actions.lattice_add_emitter, "lattice_add_emitter action missing");
+  const toolsActions = await page.evaluate(() =>
+    MenuBar.menus.tools.structure
+      .filter((item) => typeof item === "object" && item?.id?.startsWith("lattice"))
+      .map((item) => item.id)
+      .sort(),
+  );
+  assert.deepEqual(
+    toolsActions,
+    ["lattice_component_json", "lattice_physics", "lattice_preview"],
+    "Tools menu must only keep physics, JSON and preview entries",
+  );
 
   const model = await page.evaluate(() => Codecs.project.compile({ raw: true }));
   assert.ok(model.lattice, "compiled project must contain the lattice section");

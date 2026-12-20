@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 const copy = value => JSON.parse(JSON.stringify(value));
 const roles = ["j1", "j2", "j3", "j4", "j5", "j6", "tip", "goal"];
 // Minimal DOM boundary for form events; no layout/Blockbench claims are made here.
@@ -202,7 +202,7 @@ function host(groups, metadata = {}) {
     }
   }
   const modeSwitches = [];
-  const Modes = { id: "kasuga_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
+  const Modes = { id: "lattice_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
   class Action {
     constructor(id, options) { Object.assign(this, { id, ...options }); this.node = new Node("div"); BarItems[id] = this; }
     update() {}
@@ -231,10 +231,10 @@ function host(groups, metadata = {}) {
     } } },
     Event: class { constructor(type) { this.type = type; } },
   });
-  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
-  vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows,refreshConfig,setConfigPanel:value=>{configPanel=value}};\n  Plugin.register("kasuga_model_components", {'), context);
+  vm.runInContext(source.replace('  Plugin.register("lattice_model_components", {',
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows,refreshConfig,setConfigPanel:value=>{configPanel=value}};\n  Plugin.register("lattice_model_components", {'), context);
   return { api: context.hostApi, project: context.Project, groups: Group.all, Group, Modes, modeSwitches, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
@@ -600,7 +600,7 @@ function secondSkeleton() {
   return groups;
 }
 const describe = g => ({id: g.uuid, name: g.name, ik_role: g.lattice_bone?.ik_role});
-const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("kasuga-ik-chain"));
+const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("lattice-ik-chain"));
 
 test("multi-chain append unions roles and exact UUID bindings without stealing names", () => {
   const f = fixture(), second = secondSkeleton(), groups = [...f.groups, ...second];
@@ -679,14 +679,14 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
   const f = fixture(), h = host(f.groups), empty = new Node("section");
   h.api.renderLibIk(empty);
   assert.equal(empty.querySelectorAll("h3").length, 0);
-  assert.equal(empty.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(empty.querySelectorAll("input").filter(n => n.id === "lattice-lib-ik-preview").length, 0);
   const row = h.api.createLibIkPreviewRow();
-  assert.equal(row.className, "kasuga-lib-ik-preview");
+  assert.equal(row.className, "lattice-lib-ik-preview");
   const label = row.children.find(n => n.tagName === "label");
   const input = row.children.find(n => n.tagName === "input");
   assert.equal(label.textContent, "IK 预览");
-  assert.equal(label.htmlFor, "kasuga-lib-ik-preview");
-  assert.equal(input.id, "kasuga-lib-ik-preview");
+  assert.equal(label.htmlFor, "lattice-lib-ik-preview");
+  assert.equal(input.id, "lattice-lib-ik-preview");
   assert.equal(input.type, "checkbox");
   assert.equal(input.className, "focusable_input toggle_switch");
   h.api.syncLibIkPreviewRow();
@@ -697,7 +697,7 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
   assert.equal(input.disabled, false);
   const filled = new Node("section"); assert.equal(h.api.renderLibIk(filled), true);
   assert.equal(filled.querySelectorAll("h3").length, 0);
-  assert.equal(filled.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(filled.querySelectorAll("input").filter(n => n.id === "lattice-lib-ik-preview").length, 0);
 });
 
 test("empty and multi-chain panels build the native tree and expand only the appended chain", () => {
@@ -706,7 +706,7 @@ test("empty and multi-chain panels build the native tree and expand only the app
   const empty = new Node("section");
   assert.equal(h.api.renderLibIk(empty), true);
   assert.equal(chainRows(empty).length, 0);
-  assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("kasuga-ik-toolbar")).length, 1);
+  assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("lattice-ik-toolbar")).length, 1);
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"arm", base:f.groups[0].uuid, tip:f.groups[6].uuid, goal:f.groups[7].uuid});
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"second", base:second[0].uuid, tip:second[6].uuid, goal:""});
   assert.deepEqual(h.errors, []);
@@ -745,10 +745,10 @@ test("IK mode renders the lib IK empty panel with no legacy fields or prompts an
     assert.ok(!rendered.includes(legacy), legacy + " must not appear in IK mode");
   for (const key of ["target", "root", "target_position", "enabled", "iterations", "tolerance", "max_step", "minimum", "maximum"])
     assert.equal(root.querySelector(`[data-field="${key}"]`), undefined, key + " must not appear in IK mode");
-  assert.ok(root.querySelector(".kasuga-ik-toolbar"));
-  assert.ok(h.BarItems.kasuga_ik_add, "lib IK add toolbar action must be mounted");
+  assert.ok(root.querySelector(".lattice-ik-toolbar"));
+  assert.ok(h.BarItems.lattice_ik_add, "lib IK add toolbar action must be mounted");
   const before = h.dialogs.length;
-  h.BarItems.kasuga_ik_add.click();
+  h.BarItems.lattice_ik_add.click();
   assert.equal(h.dialogs.length, before + 1, "add toolbar must open the lib IK chain dialog");
   assert.match(h.dialogs.at(-1).title, /新建 lib IK/);
   const f2 = fixture(), h2 = host(f2.groups);
@@ -763,7 +763,7 @@ test("IK mode renders the lib IK empty panel with no legacy fields or prompts an
 });
 
 test("component panel uses LATTICE title and top-level IK/physics/sync tabs with retained content", () => {
-  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
   assert.match(source, /name:\s*"LATTICE"/);
   assert.ok(!source.includes('name: "Lattice 骨骼组件"'));
   const f = fixture(), h = host(f.groups, { isApp: true });
@@ -789,13 +789,13 @@ test("component panel uses LATTICE title and top-level IK/physics/sync tabs with
     return out;
   };
   const tabBar = root.children[0];
-  assert.ok((tabBar.className || "").split(" ").includes("kasuga-tabs"));
+  assert.ok((tabBar.className || "").split(" ").includes("lattice-tabs"));
   const [ikTab, physicsTab, syncTab] = tabBar.children;
   assert.deepEqual(tabBar.children.map((node) => node.textContent), ["IK 配置", "物理配置", "同步设置"]);
   assert.ok((ikTab.className || "").split(" ").includes("is-active"));
-  assert.ok((physicsTab.className || "").split(" ").includes("kasuga-tab"));
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
-  assert.equal(find(tabBar, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.ok((physicsTab.className || "").split(" ").includes("lattice-tab"));
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
+  assert.equal(find(tabBar, (n) => n.id === "lattice-lib-ik-preview").length, 0);
   assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
   const modeBefore = h.Modes.id;
   syncTab.onclick();
@@ -804,7 +804,7 @@ test("component panel uses LATTICE title and top-level IK/physics/sync tabs with
   assert.ok(!(ikTab.className || "").split(" ").includes("is-active"));
   const syncDetails = find(root, (n) => n.dataset?.section === "live-sync")[0];
   assert.ok(syncDetails);
-  assert.ok((syncDetails.className || "").split(" ").includes("kasuga-live-sync"));
+  assert.ok((syncDetails.className || "").split(" ").includes("lattice-live-sync"));
   assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-service-status").length);
   assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-client-status").length);
   assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-port-input").length);
@@ -819,13 +819,13 @@ test("component panel uses LATTICE title and top-level IK/physics/sync tabs with
       syncDetails,
       (n) =>
         n.tagName === "label" &&
-        (n.className || "").split(" ").includes("kasuga-label") &&
+        (n.className || "").split(" ").includes("lattice-label") &&
         n.textContent === labelText,
     )[0];
-    assert.ok(label, labelText + " must use the IK kasuga-label");
+    assert.ok(label, labelText + " must use the IK lattice-label");
     assert.ok(
-      (label.parentNode?.className || "").split(" ").includes("kasuga-field"),
-      labelText + " must be wrapped in a kasuga-field",
+      (label.parentNode?.className || "").split(" ").includes("lattice-field"),
+      labelText + " must be wrapped in a lattice-field",
     );
     assert.ok(
       find(
@@ -839,29 +839,29 @@ test("component panel uses LATTICE title and top-level IK/physics/sync tabs with
     );
   }
   assert.equal(
-    find(syncDetails, (n) => (n.className || "").split(" ").includes("kasuga-live-label")).length,
+    find(syncDetails, (n) => (n.className || "").split(" ").includes("lattice-live-label")).length,
     0,
   );
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
   // Refresh events while on sync tab must keep the sync tab and its panel content.
   h.api.refreshConfig(true);
   assert.ok((find(root, (n) => n.dataset?.action === "sync-mode")[0].className || "").split(" ").includes("is-active"));
   assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
   find(root, (n) => n.dataset?.action === "ik-mode")[0].onclick();
   assert.equal(h.Modes.id, modeBefore);
   assert.ok((find(root, (n) => n.dataset?.action === "ik-mode")[0].className || "").split(" ").includes("is-active"));
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
   assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
 
   // Physics tab keeps its DOM and uncommitted edits across a sync detour.
-  h.Modes.options.kasuga_ik_mode = { select() { h.Modes.id = "kasuga_ik_mode"; } };
-  h.Modes.options.kasuga_physics_mode = { select() { h.Modes.id = "kasuga_physics_mode"; } };
+  h.Modes.options.lattice_ik_mode = { select() { h.Modes.id = "lattice_ik_mode"; } };
+  h.Modes.options.lattice_physics_mode = { select() { h.Modes.id = "lattice_physics_mode"; } };
   find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
-  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(h.Modes.id, "lattice_physics_mode");
   const physicsBody = root.children[1].children[0];
   assert.equal(physicsBody.dataset.tab, "physics");
-  assert.ok((physicsBody.className || "").split(" ").includes("kasuga-tab-panel"));
+  assert.ok((physicsBody.className || "").split(" ").includes("lattice-tab-panel"));
   const massRow = find(physicsBody, (n) => n.dataset?.field === "mass")[0];
   const massInput = find(massRow, (n) => n.tagName === "input" && n.type === "number")[0];
   massInput.value = "7";
@@ -870,7 +870,7 @@ test("component panel uses LATTICE title and top-level IK/physics/sync tabs with
   assert.equal(find(root, (n) => n.dataset?.field === "mass").length, 0);
   h.api.refreshConfig(true);
   find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
-  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(h.Modes.id, "lattice_physics_mode");
   assert.equal(root.children[1].children[0], physicsBody);
   const restoredMassRow = find(root, (n) => n.dataset?.field === "mass")[0];
   const restoredMassInput = find(restoredMassRow, (n) => n.tagName === "input" && n.type === "number")[0];
@@ -897,26 +897,26 @@ test("plain edit mode defaults the panel to sync settings content", () => {
     return out;
   };
   const tabBar = root.children[0];
-  assert.ok((tabBar.className || "").split(" ").includes("kasuga-tabs"));
+  assert.ok((tabBar.className || "").split(" ").includes("lattice-tabs"));
   const active = tabBar.children.find((node) => (node.className || "").split(" ").includes("is-active"));
   assert.equal(active.dataset.tab, "sync");
   assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
   // IK configuration remains reachable from edit mode without leaving edit mode.
   tabBar.children.find((node) => node.dataset.action === "ik-mode").onclick();
   assert.equal(h.Modes.id, "edit");
   const ikTabBar = root.children[0];
   assert.ok((ikTabBar.children.find((node) => node.dataset.action === "ik-mode").className || "").split(" ").includes("is-active"));
-  assert.equal(find(root, (n) => n.id === "kasuga-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
   assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
 });
 
 test("legacy IK editor strings and functions are removed from the plugin", () => {
-  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
   for (const token of [
     "一键创建 IK 目标", "目标骨骼", "链根骨骼", "legacy IK 创建已停用", "菱形闭环",
     "editDiamonds", "createIkTarget", "createRodControls", "disableLegacyIkCreation",
-    "LEGACY_IK_CREATE_REASON", "DEFAULT_IK", "kasuga_diamonds", "move-target", "create-ik", "rod-controls",
+    "LEGACY_IK_CREATE_REASON", "DEFAULT_IK", "lattice_diamonds", "move-target", "create-ik", "rod-controls",
   ]) assert.ok(!source.includes(token), token + " must be removed from the legacy IK editor");
 });
 
@@ -962,8 +962,8 @@ test("outliner reuses scoped host CSS through imports and layers with nested CSS
   const restricted = {get cssRules() {throw Error("Cross-origin stylesheet");}};
   h.document.styleSheets = [{cssRules:[{cssRules:[{styleSheet:imported}]}]},restricted];
   const copied = h.api.nativeIkOutlinerCss();
-  assert.match(copied,/\.kasuga-ik-tree ul \{ position: relative;/);
-  assert.match(copied,/\.kasuga-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
+  assert.match(copied,/\.lattice-ik-tree ul \{ position: relative;/);
+  assert.match(copied,/\.lattice-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
   assert.doesNotMatch(copied,/#cubes_list|\.outliner_object/);
 });
 
@@ -1126,7 +1126,7 @@ test("an IK target exists without a chain, exports, and can be attached later", 
 
 const setValue = (node, value) => { node.value = String(value); node.oninput(); };
 function axisFields(row, axis) {
-  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("lattice-field"));
   const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "旋转 " + axis));
   const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
     label.textContent === kind && (label.title || "").startsWith("旋转 " + axis + " ")));
@@ -1138,7 +1138,7 @@ function axisFields(row, axis) {
   };
 }
 function translationFields(row, axis) {
-  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("lattice-field"));
   const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "平移 " + axis));
   const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
     label.textContent === kind && (label.title || "").startsWith("平移 " + axis + " ")));
@@ -1570,27 +1570,27 @@ test("outliner group selection expands its tree node without collapsing and node
   const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
   assert.equal(h.api.renderLibIk(root), true);
   // Collapse the chain first via its native opener.
-  const chainLi = treeNodeById(root, "kasuga-ik-arm");
+  const chainLi = treeNodeById(root, "lattice-ik-arm");
   assert.equal(chainLi.children[1].hidden, false);
   const opener = chainLi.children[0].children.find(n => n.className.includes("icon-open-state"));
   opener.onclick();
   const rootCollapsed = new Node("section");
   h.api.renderLibIk(rootCollapsed);
-  assert.equal(treeNodeById(rootCollapsed, "kasuga-ik-arm").children[1].hidden, true);
+  assert.equal(treeNodeById(rootCollapsed, "lattice-ik-arm").children[1].hidden, true);
   // Selecting j3's Group expands the chain and selects its joint row.
   h.Group.multi_selected = [h.groups[2]];
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root2 = new Node("section");
   h.api.renderLibIk(root2);
-  const expandedChain = treeNodeById(root2, "kasuga-ik-arm");
+  const expandedChain = treeNodeById(root2, "lattice-ik-arm");
   assert.equal(expandedChain.children[1].hidden, false);
-  const joint2 = treeNodeById(root2, "kasuga-ik-arm:joint:2");
+  const joint2 = treeNodeById(root2, "lattice-ik-arm:joint:2");
   assert.ok(outlinerHeader(joint2).className.includes("selected"));
   // Selecting again keeps it expanded (never toggles closed); only one node is selected.
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  assert.equal(treeNodeById(root3, "kasuga-ik-arm").children[1].hidden, false);
+  assert.equal(treeNodeById(root3, "lattice-ik-arm").children[1].hidden, false);
   assert.equal(root3.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected")).length, 1);
   // Unbound Group is a no-op.
@@ -1601,13 +1601,13 @@ test("outliner group selection expands its tree node without collapsing and node
   const beforeSelected = h.groups[2].selected;
   const root4 = new Node("section");
   h.api.renderLibIk(root4);
-  const tipLi = treeNodeById(root4, "kasuga-ik-arm:tip");
+  const tipLi = treeNodeById(root4, "lattice-ik-arm:tip");
   h.groups[6].select = function () { this.selected = true; };
   outlinerHeader(tipLi).onclick();
   assert.equal(h.groups[6].selected, true);
   const root5 = new Node("section");
   h.api.renderLibIk(root5);
-  assert.ok(outlinerHeader(treeNodeById(root5, "kasuga-ik-arm:tip")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root5, "lattice-ik-arm:tip")).className.includes("selected"));
   const selectedNodes = root5.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected"));
   assert.equal(selectedNodes.length, 1);
@@ -1622,18 +1622,18 @@ test("tree to outliner sync is reentrant-safe and recursive outliner selection d
     h.Group.multi_selected = [h.groups[3]];
     recursiveResult = h.api.syncLibIkSelectionFromOutliner();
   };
-  const joint1 = treeNodeById(root, "kasuga-ik-arm:joint:1");
+  const joint1 = treeNodeById(root, "lattice-ik-arm:joint:1");
   outlinerHeader(joint1).onclick();
   assert.equal(recursiveResult, false);
   const root2 = new Node("section");
   h.api.renderLibIk(root2);
-  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
-  assert.equal(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:3")).className.includes("selected"), false);
+  assert.ok(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:1")).className.includes("selected"));
+  assert.equal(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:3")).className.includes("selected"), false);
   // After the guarded call returns, normal outliner -> tree sync still works.
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  assert.ok(outlinerHeader(treeNodeById(root3, "kasuga-ik-arm:joint:3")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root3, "lattice-ik-arm:joint:3")).className.includes("selected"));
 });
 
 test("tree node clicks keep the current config mode while the outline button still switches to edit", () => {
@@ -1646,9 +1646,9 @@ test("tree node clicks keep the current config mode while the outline button sti
     };
   };
   f.groups.slice(0, 7).forEach(bindSelect);
-  outlinerHeader(treeNodeById(root, "kasuga-ik-arm:joint:1")).onclick();
+  outlinerHeader(treeNodeById(root, "lattice-ik-arm:joint:1")).onclick();
   assert.deepEqual(h.modeSwitches, []);
-  assert.equal(h.Modes.id, "kasuga_ik_mode");
+  assert.equal(h.Modes.id, "lattice_ik_mode");
   assert.equal(f.groups[1].selected, true);
   assert.deepEqual(h.Group.multi_selected, [f.groups[1]]);
   const root2 = new Node("section");
@@ -1656,21 +1656,21 @@ test("tree node clicks keep the current config mode while the outline button sti
   const selectedNodes = root2.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected"));
   assert.equal(selectedNodes.length, 1);
-  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:1")).className.includes("selected"));
   // Physics config mode also stays put for node clicks.
-  h.Modes.id = "kasuga_physics_mode";
-  outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:tip")).onclick();
+  h.Modes.id = "lattice_physics_mode";
+  outlinerHeader(treeNodeById(root2, "lattice-ik-arm:tip")).onclick();
   assert.deepEqual(h.modeSwitches, []);
-  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(h.Modes.id, "lattice_physics_mode");
   assert.equal(f.groups[6].selected, true);
   // In plain edit mode a node click still targets edit mode.
   h.Modes.id = "edit";
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  outlinerHeader(treeNodeById(root3, "kasuga-ik-arm")).onclick();
+  outlinerHeader(treeNodeById(root3, "lattice-ik-arm")).onclick();
   assert.deepEqual(h.modeSwitches, ["edit"]);
   // The explicit "在大纲选择" button keeps switching to edit mode from config mode.
-  h.Modes.id = "kasuga_ik_mode";
+  h.Modes.id = "lattice_ik_mode";
   h.modeSwitches.length = 0;
   const root4 = new Node("section");
   h.api.renderLibIk(root4);
@@ -1820,9 +1820,9 @@ test("constant channel toggles render in one row and gate constant_pose axes and
   h.api.renderLibIk(root);
   const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
   assert.ok(targetSet);
-  const row = targetSet.querySelectorAll(".kasuga-constant-toggles")[0];
+  const row = targetSet.querySelectorAll(".lattice-constant-toggles")[0];
   assert.ok(row, "single toggle row");
-  assert.ok(row.className.includes("kasuga-row"));
+  assert.ok(row.className.includes("lattice-row"));
   const inputs = row.querySelectorAll("input");
   assert.equal(inputs.length, 4);
   assert.deepEqual(inputs.map(input => input.type), ["checkbox", "checkbox", "checkbox", "checkbox"]);
@@ -1838,8 +1838,8 @@ test("constant channel toggles render in one row and gate constant_pose axes and
     rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
   assert.equal(positionRow.attributes["data-disabled-axes"], "y");
   assert.equal(rotationRow.attributes["data-disabled-axes"], "xyz");
-  assert.equal(positionRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 1);
-  assert.equal(rotationRow.querySelectorAll(".kasuga-ik-coordinate-disabled").length, 3);
+  assert.equal(positionRow.querySelectorAll(".lattice-ik-coordinate-disabled").length, 1);
+  assert.equal(rotationRow.querySelectorAll(".lattice-ik-coordinate-disabled").length, 3);
 });
 
 test("target mask checkboxes render as two rows of three and still write t.mask", () => {
@@ -1847,13 +1847,13 @@ test("target mask checkboxes render as two rows of three and still write t.mask"
   assert.equal(h.api.renderLibIk(root), true);
   const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
   assert.ok(targetSet);
-  const rows = targetSet.querySelectorAll(".kasuga-mask-toggles");
+  const rows = targetSet.querySelectorAll(".lattice-mask-toggles");
   assert.equal(rows.length, 2);
   assert.deepEqual(rows.map(row => row.querySelectorAll("label").map(label => label.textContent)),
     [["mask.px", "mask.py", "mask.pz"], ["mask.rx", "mask.ry", "mask.rz"]]);
   for (const row of rows) {
-    assert.ok(row.className.includes("kasuga-row"));
-    assert.equal(row.querySelectorAll(".kasuga-field").length, 3);
+    assert.ok(row.className.includes("lattice-row"));
+    assert.equal(row.querySelectorAll(".lattice-field").length, 3);
     assert.deepEqual(row.querySelectorAll("input").map(input => input.attributes.type),
       ["checkbox", "checkbox", "checkbox"]);
   }

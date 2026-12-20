@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 
 const document = (lights) => ({
   version: 1,

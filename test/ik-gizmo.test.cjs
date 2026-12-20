@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 const close = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b}`);
 const close3 = (a, b, eps = 1e-6) => a.forEach((v, i) => close(v, b[i], eps));
 

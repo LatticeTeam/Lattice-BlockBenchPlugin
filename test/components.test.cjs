@@ -1,11 +1,12 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 require("./ik-authoring.test.cjs");
 require("./ik-preview.test.cjs");
 require("./ik-gizmo.test.cjs");
 require("./live-sync.test.cjs");
 require("./lights-schema.test.cjs");
+require("./element-panel.test.cjs");
 const rig = () => ({
   version: 1,
   bones: [
@@ -148,7 +149,7 @@ test("live pack publications preserve native JSON and reject path escapes", () =
   const fs = require("node:fs"),
     path = require("node:path"),
     os = require("node:os");
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "kasuga-live-pack-"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lattice-live-pack-"));
   try {
     const model = {
         meta: { format_version: "5.0" },

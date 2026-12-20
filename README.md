@@ -4,15 +4,15 @@ This repository contains the standalone Blockbench plugin, its tests, and a
 small demo project. The plugin file is loaded directly by Blockbench; no build
 step is required.
 
-将 `kasuga_model_components.js` 通过 Blockbench 的“文件 → 插件 → 从文件加载插件”安装。网页和桌面版均使用这一个文件，不需要构建插件。最低版本为 4.12.0，开发验证使用 Blockbench 5.2.2 官方源码构建版。
+将 `lattice_model_components.js` 通过 Blockbench 的“文件 → 插件 → 从文件加载插件”安装。网页和桌面版均使用这一个文件，不需要构建插件。最低版本声明为 **5.1.0**：原生元素面板依赖 `property.merge` 合并属性补丁（5.1.0-beta.1 引入；5.0.x 为直接赋值，编辑不生效），且 5.1.0 的 `VersionUtil` 不接受 `5.1.0-beta.1` 形式的最低版本，所以声明稳定版 `5.1.0`。已在 Blockbench v5.1.0-beta.1、v5.1.0 与 v5.2.4 的官方源码构建版验证（加载、LATTICE 面板、元素面板字段与添加元素下拉、光源/粒子源创建编辑、线框/预览均通过）；v5.0.7 对照失败。注意 v5.1.0 默认 314px 的窄右栏下，部分较长中文标签会把嵌套表单控件挤到视口外，拖宽右栏即可操作（v5.2.2 起测量方式改进后默认栏宽也可见）。
 
-打开模型后使用“工具”菜单：
+打开模型后使用“工具”菜单（IK、粒子源与光源的编辑入口在 LATTICE 侧栏与原生面板）：
 
-- **编辑 IK / IK 配置模式**：打开常驻侧栏。无 IK 时显示 lib IK 空面板，从“添加”工具栏新建 IK 链、目标或 HINGE 关节；已有资产时编辑链、role、轴框架、角度/平移限位与 DLS 参数，点“校验并应用 lib IK”。IK 预览开关位于页签上方。点击视口中的水滴形骨骼或模型体块选择所属组；骨骼宽钝端表示根部，尖端表示尾部。
+- **IK 配置 / 物理配置 / 同步设置**：LATTICE 侧栏页签。IK 页签中无 IK 时显示 lib IK 空面板，从“添加”工具栏新建 IK 链、目标或 HINGE 关节；已有资产时编辑链、role、轴框架、角度/平移限位与 DLS 参数，点“校验并应用 lib IK”。IK 预览开关位于页签上方。点击视口中的水滴形骨骼或模型体块选择所属组；骨骼宽钝端表示根部，尖端表示尾部。
 - **编辑物理骨骼 / 物理配置模式**：同一侧栏批量设置球/盒/胶囊、偏移、旋转、质量、阻尼、摩擦、碰撞过滤与父刚体关节。盒尺寸为三个半长；胶囊 X 为半径、Y 为圆柱段长度。视口提供位置、旋转、尺寸手柄；骨骼枢轴与刚体参数都有数值输入，父级骨骼可点“点选骨骼”拾取。
-- **新增/编辑粒子源**：粒子源是原生 Locator 定位点，可在大纲选中、平移、旋转、重命名、复制、删除或拖入骨骼。它没有体积，不会生成模型面。设置发射率、寿命、喷射速度/角度、尺寸、颜色、加速度、纹理 ID 和 local/world 空间；喷射方向为定位点局部 +Y。颜色支持预设调色板、渐变选色和 HEX 输入。
+- **添加Lattice粒子源 / 添加Lattice光源**：在大纲（Outliner）“添加元素”下拉菜单（`+` 按钮的箭头）中新增的两个入口，创建原生 Locator 并自动选中。粒子源与光源的所有参数随后在 Blockbench 原生“元素”面板（变换面板旁的“元素”页签）中编辑，控件全部使用原生 Property/Number/Select/Checkbox/Vector/Color 组件；面板默认与页签同高、内容超出时内部滚动，拖动下方分隔条可调整面板高度，滚动可视范围跟随拖拽结果变化（内容不足时不留死空白），长表单不会把下方“大纲”面板挤出窗口。粒子源支持发射率、寿命、喷射速度/角度、尺寸、颜色（含预设调色板）、加速度、纹理 ID 和 local/world 空间，光源支持点/矩形面/球形体积/聚光灯、HEX/色温、强度、作用半径、面光尺寸/双面发光、聚光内外半角与阴影、体积介质参数。喷射方向为定位点局部 +Y，聚光灯零旋转朝局部 +Z。
+- **光源范围线框**：任何光源定位点在视口中始终以橙色纯线框渲染影响范围（点/体积光为影响球三正交圆，面光为矩形棱柱，聚光灯为纯线条锥桶：外圈圆 + 汇聚到光源起点的射线，另绘内半角圈），随位置/旋转/角度参数实时更新，元素隐藏或删除后自动清理，不遮挡原生选择框。
 - **组件 JSON**：修改高级参数及逐链节限制，未知字段会保留。
-- **放置光源 / 编辑光源**：在选中骨骼的枢轴（未选骨骼时为原点）新建原生 Locator。可直接用原生移动/旋转工具放置，或在大纲复制、重命名、删除、换父骨骼。支持点光源、矩形面光源和球形体积光，颜色选择器/HEX、可选色温、强度、作用半径、面光尺寸/双面发光和体积介质参数；支持 Undo/Redo。长度使用像素，16 像素为游戏中一方块，面光零旋转朝局部 +Z。
 - **开始/停止预览**：直接在模型视窗预览 IK、次级骨骼摆动和粒子。编辑、保存、导出、切项目、Undo 或卸载会停止预览并恢复姿态。
 
 先打开[演示工程](examples/rig.bbmodel)，运行预览，再选择 `tip`、`tail` 或 `exhaust` 编辑参数。参数编辑支持 Undo/Redo。
@@ -32,7 +32,7 @@ NODE_PATH=/path/to/playwright/node_modules \
 npm run record-demo
 ```
 
-输出目录还包含分步截图、SRT 字幕、步骤说明、起始/完成工程与检查报告。`KASUGA_TUTORIAL_OUTPUT` 指定输出目录，`KASUGA_TUTORIAL_VOICE=off` 关闭配音；非 macOS 默认只录字幕。演示使用仓库模型，不读取用户私有模型。自动同步部分演示设置入口，完整同步需桌面版与游戏客户端。
+输出目录还包含分步截图、SRT 字幕、步骤说明、起始/完成工程与检查报告。`LATTICE_TUTORIAL_OUTPUT` 指定输出目录，`LATTICE_TUTORIAL_VOICE=off` 关闭配音；非 macOS 默认只录字幕。演示使用仓库模型，不读取用户私有模型。自动同步部分演示设置入口，完整同步需桌面版与游戏客户端。
 
 批量编辑时，每个参数名前的勾选表示“应用此字段”；修改输入框会自动勾选。未勾选字段保留每根骨骼自己的值，混合值会有提示。点击“应用到 N 根骨骼”会先验证整个模型，再生成一次可撤销的修改。Esc 取消关系拾取或正在进行的手柄拖动。“父级骨骼”修改组层级；“父级刚体”设置物理关节，两者独立。
 
@@ -44,18 +44,14 @@ npm run record-demo
 
 ## 保存后自动同步
 
-桌面版插件默认在 `127.0.0.1:48721` 启动本机同步服务，由单人本地世界中的游戏客户端主动连接（不写 home 目录登记文件，也不在游戏侧开监听端口）。在 `LATTICE` 侧栏的“同步设置”页签中可修改端口并看到对应可复制命令；端口被占用时不会自动递增，按界面提示改端口后执行 `/lattice_models live start <端口>`。网页版仍可使用编辑与视口预览，自动同步需要 Blockbench 桌面版本地文件权限。
+桌面版插件默认在 `127.0.0.1:48721` 启动本机同步服务，由单人本地世界中的游戏客户端主动连接（不写 home 目录登记文件，也不在游戏侧开监听端口）。在 `LATTICE` 侧栏的“同步设置”页签中可修改端口并看到对应可复制命令；端口被占用时不会自动递增，按界面提示改端口后执行 `/lattice_models live start <端口>`。网页版仍可使用编辑与视口预览，自动同步需要 Blockbench 桌面版本地文件权限。旧版“选择资源包目录 + 手动资源 ID”的同步入口已移除，统一使用下方按工程文件名自动连接的模式。
 
 1. 在单人本地世界（未开启“对局域网开放”，允许命令）中执行 `/lattice_models live start`（默认端口 `48721`；自定义端口为可选位置参数，例如 `/lattice_models live start 48800`）。客户端创建并挂载当前游戏目录下的 `resourcepacks/lattice_live`，随后连接 Blockbench 本机服务。
-2. 打开 Blockbench 桌面版并进入 `LATTICE` 侧栏，切到“同步设置”页签；“保存后同步到游戏”区域会列出已连接的游戏客户端与当前窗口打开的所有工程。多客户端时可点“设为活动”选择唯一写入目标；切换后旧客户端会显示断开提示，非活动客户端不接收写入。
-3. 每个打开工程一行显示显示名、保存路径/父目录、映射资源 ID 与预览命令名（例如 `lattice_live:models/dfh2_cab.bbmodel` / `/lattice_preview place dfh2_cab`）、冲突提示、`立即同步` 按钮与 `开启自动同步` 复选框。工程名会按文件名规范化；含中文或非法字符时使用确定性兜底 `model_<sha1 前 6 位>`；当前窗口多个工程映射到同一资源名时全部标红拒绝同步，请重命名其中一个工程文件。
-4. 手动“立即同步”与批量“同步全部已启用工程”只读取已保存到磁盘的 `.bbmodel` 内容，不自动保存未保存修改；批量仅处理当前会话中已手动点击或勾选启用过的工程。勾选“开启自动同步”只在该工程成功保存后触发一次同步，默认关闭且**不持久化**：关闭/重开工程或重启 Blockbench 后回到“未同步”、自动同步关闭，需要重新操作。
+2. 打开 Blockbench 桌面版并进入 `LATTICE` 侧栏，切到“同步设置”页签；“保存后同步到游戏”区域会列出已连接的游戏客户端与当前工程。多客户端时可点“设为活动”选择唯一写入目标；切换后旧客户端会显示断开提示，非活动客户端不接收写入。
+3. 当前工程一行显示显示名、保存路径/父目录、映射资源 ID 与预览命令名（例如 `lattice_live:models/dfh2_cab.bbmodel` / `/lattice_preview place dfh2_cab`）、冲突提示、`立即同步` 按钮与 `开启自动同步` 复选框。工程名会按文件名规范化；含中文或非法字符时使用确定性兜底 `model_<sha1 前 6 位>`；不同工程映射到同一资源名时会标红拒绝同步，请重命名其中一个工程文件。
+4. “立即同步”只读取已保存到磁盘的 `.bbmodel` 内容，不自动保存未保存修改；未保存或资源冲突时会显示错误且不写入。勾选“开启自动同步”只在该工程成功保存后触发一次同步，默认关闭且**不持久化**：关闭/重开工程或重启 Blockbench 后回到“未同步”、自动同步关闭，需要重新操作。
 5. 状态小字固定为 `同步中 / 已同步 / 自动同步中 / 已自动同步 / 未同步`。同步只写入当前活动连接上报并校验过的 `resourcepacks/lattice_live` 目录，原子替换模型文件、更新扫描清单 `model_proxy.json`，最后写发布标记 `.lattice-sync.json`。游戏安静 350 ms 后自动执行资源重载；连续保存会合并，在途重载不会重入。
 6. 游戏内用 `/lattice_models live status` 查看状态，`/lattice_models live stop` 关闭监听与连接。重启游戏或插件后需重新连接/重新勾选自动同步。当前使用完整资源重载，重载期间会出现游戏加载界面。
-
-### 旧手动同步模式（兼容）
-
-侧栏“高级：旧手动同步模式（目录 / 资源 ID）”保留原有按工程保存路径配置 `directory`、任意资源 ID 与 Java / Bedrock 格式的兼容入口，配置仍保存在本机 localStorage 的 `lattice_live:<保存路径>` 键中；旧配置的 `enabled: true` 只沿旧手动路径生效，不会让新默认模式视为已开启自动同步。新工程默认推荐直接使用上方的按项目文件名自动连接模式。
 
 ## JSON 兼容
 
@@ -69,11 +65,11 @@ bbmodel 同时保存 unhandled_root_fields.lattice 同源备份，打开时优�
 
 插件采用增量格式，只在宿主编解码器生成的 JSON 中附加 `lattice`：bbmodel 与 Java 模型放在根对象，Bedrock 放在对应的 `minecraft:geometry[]` 对象。原来的 `elements`、`bones`、`textures`、`groups` 和其他字段不替换、不删除；不带扩展的模型继续走既有加载流程。Java 原生无骨架，额外骨骼和元素索引绑定全部放在扩展里。
 
-格式、单位和默认值见 [Lattice 组件参考](https://github.com/KasugaLibGroup/KasugaLibNext/blob/master/doc/reference/mc-model-components.md)，Java / Bedrock 示例与 JSON Schema 位于 [Lattice examples/model-components](https://github.com/KasugaLibGroup/KasugaLibNext/tree/master/examples/model-components)。保留原生结构使普通读取器仍可读取静态几何；IK/物理/发射行为需要理解扩展的读取器。对会拒绝未知键的严格格式校验器，须另外验证其兼容性，不能从 JSON 合法推断其运行时接受。
+格式、单位和默认值见 [Lattice 组件参考](https://github.com/LatticeTeam/Lattice/blob/master/doc/guides/mc-model-components.md)，Java / Bedrock 示例与 JSON Schema 位于 [Lattice examples/model-components](https://github.com/LatticeTeam/Lattice-Demos/tree/main/examples/model-components)。保留原生结构使普通读取器仍可读取静态几何；IK/物理/发射行为需要理解扩展的读取器。对会拒绝未知键的严格格式校验器，须另外验证其兼容性，不能从 JSON 合法推断其运行时接受。
 
 ## 当前预览范围
 
-光源随 Locator 和父骨骼运动，数据作为可选 `lattice.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。类型支持 `point`、`area`、`volumetric` 和 `spot`（聚光灯零旋转朝局部 +Z，`inner_angle` / `outer_angle` 为内外半角，默认 15° / 25°，要求 0 ≤ 内半角 ≤ 外半角、0 < 外半角 < 90°；`shadows: false` 可关闭聚光阴影，默认开启）。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。编辑器预览用简化线框和 Three.js 灯光表示点/面/体积/聚光朝向、锥角与范围，不模拟游戏内的真实阴影和体积散射。
+光源随 Locator 和父骨骼运动，数据作为可选 `lattice.lights` 导出；bbmodel、Java 和 Bedrock 均保留原生几何。游戏加载后自动绑定模型附着点，跟随动画，并在卸载或销毁实例时移除。类型支持 `point`、`area`、`volumetric` 和 `spot`（聚光灯零旋转朝局部 +Z，`inner_angle` / `outer_angle` 为内外半角，默认 15° / 25°，要求 0 ≤ 内半角 ≤ 外半角、0 < 外半角 < 90°；`shadows: false` 可关闭聚光阴影，默认开启）。勾选色温时，色温覆盖 HEX 颜色；关闭色温后恢复保存的颜色。编辑器视口对任何光源始终绘制橙色纯线框影响范围（点/体积：影响球三正交圆；面光：矩形棱柱；聚光：外圈圆 + 汇聚射线与内半角圈，纯线条无面）；“开始/停止预览”额外用简化线框和 Three.js 灯光表示朝向、锥角与范围，不模拟游戏内的真实阴影和体积散射。
 
 编辑器预览用颜色标记、面板/介质轮廓和 Three.js 点光展示摆放，不复刻游戏的矩形积分、体积散射或阴影。最终照明使用 Lattice 的资源 shader；色温预览与游戏采用相同近似拟合。
 
@@ -92,7 +88,7 @@ npm test
 Agent 开发时可使用浏览器工作流工具，一条命令准备/启动本地网页 Blockbench、加载当前工作区插件并用 Playwright 驱动真实 UI（详见 [doc/agent-browser.md](doc/agent-browser.md)）：
 
 ```sh
-node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs
+node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs
 # 或
 npm run agent:browser:example
 ```
@@ -118,16 +114,16 @@ BLOCKBENCH_URL=http://127.0.0.1:8794 NODE_PATH=/path/to/playwright/node_modules 
 录制与真实鼠标测试（用户模型不入库）：
 
 ```sh
-KASUGA_PRIVATE_MODELS=/path/to/private/models \
+LATTICE_PRIVATE_MODELS=/path/to/private/models \
 NODE_PATH=/path/to/playwright/node_modules \
 npm run test:config
 ```
 
-需要 Chrome、Playwright 和 PATH 中的 FFmpeg；省略 `KASUGA_PRIVATE_MODELS` 使用仓库演示模型。`KASUGA_CONFIG_OUTPUT` 可指定输出目录。
+需要 Chrome、Playwright 和 PATH 中的 FFmpeg；省略 `LATTICE_PRIVATE_MODELS` 使用仓库演示模型。`LATTICE_CONFIG_OUTPUT` 可指定输出目录。
 
-`CHROME_PATH` 可指定 Chrome 可执行文件，`KASUGA_SMOKE_OUTPUT` 指定截图/导出目录。测试检查三种真实 codec 只添加命名空间字段、IK 收敛、Java 临时骨架恢复、物理/粒子画面、常驻面板、调色板、保存回调（网页宿主使用测试文件系统适配器）、往返、Undo、跨项目隔离及卸载清理。纯 JVM 任务为 `:modules:modelling:modelUnitTest`，目标类 `*ModelComponent*Test`、`*LiveModelSyncStateTest` 与 `*ModelEmitterLifecycleTest`。
+`CHROME_PATH` 可指定 Chrome 可执行文件，`LATTICE_SMOKE_OUTPUT` 指定截图/导出目录。测试检查三种真实 codec 只添加命名空间字段、IK 收敛、Java 临时骨架恢复、物理/粒子画面、常驻面板、调色板、保存回调（网页宿主使用测试文件系统适配器）、往返、Undo、跨项目隔离及卸载清理。纯 JVM 任务为 `:modules:modelling:modelUnitTest`，目标类 `*ModelComponent*Test`、`*LiveModelSyncStateTest` 与 `*ModelEmitterLifecycleTest`。
 
-游戏侧消费者和自动重载 smoke 仍由 [Lattice](https://github.com/KasugaLibGroup/KasugaLibNext) 维护。在 Lattice checkout 中使用隔离游戏目录与测试世界运行 `scripts/run-headless-client.sh -PkasugaClientDirectory=/path/to/isolated/game -PkasugaQuickPlayWorld=world -PkasugaTestModelEmitters=true -PkasugaTestModelLiveSync=true`；结果写入游戏目录 `debug/model-emitters/report.json`，验证自动重载、旧实例释放及最终粒子像素。
+游戏侧消费者和自动重载 smoke 仍由 [Lattice](https://github.com/LatticeTeam/Lattice) 维护。在 Lattice checkout 中使用隔离游戏目录与测试世界运行 `scripts/run-headless-client.sh -PlatticeClientDirectory=/path/to/isolated/game -PlatticeQuickPlayWorld=world -PlatticeTestModelEmitters=true -PlatticeTestModelLiveSync=true`；结果写入游戏目录 `debug/model-emitters/report.json`，验证自动重载、旧实例释放及最终粒子像素。
 
 ## License
 

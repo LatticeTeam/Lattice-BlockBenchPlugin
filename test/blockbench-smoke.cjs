@@ -32,10 +32,10 @@ const assert = require("node:assert/strict");
       if (Plugins.loading_promise) await Plugins.loading_promise;
     });
     await page.evaluate(() => {
-      window.__kasugaBaseCompiles = new WeakMap();
+      window.__latticeBaseCompiles = new WeakMap();
       for (const id of ["project", "java_block", "bedrock"])
         Codecs[id].on("compile", (event) =>
-          window.__kasugaBaseCompiles.set(
+          window.__latticeBaseCompiles.set(
             event.model,
             JSON.stringify(event.model),
           ),
@@ -45,8 +45,8 @@ const assert = require("node:assert/strict");
       async (content) =>
         new Plugin().loadFromFile(
           {
-            path: "kasuga_model_components.js",
-            name: "kasuga_model_components.js",
+            path: "lattice_model_components.js",
+            name: "lattice_model_components.js",
             // The official web loader supplies no Node require; inject only the test filesystem adapter.
             content:
               "var require = (...args) => window.require(...args);\n" + content,
@@ -54,7 +54,7 @@ const assert = require("node:assert/strict");
           true,
         ),
       fs.readFileSync(
-        path.join(__dirname, "../kasuga_model_components.js"),
+        path.join(__dirname, "../lattice_model_components.js"),
         "utf8",
       ),
     );
@@ -63,7 +63,9 @@ const assert = require("node:assert/strict");
         if (!yes) throw Error(message);
       };
       const checkBase = (model, kind) => {
-        const original = JSON.parse(window.__kasugaBaseCompiles.get(model)),
+        const stored = window.__latticeBaseCompiles.get(model);
+        if (!stored) throw Error(`checkBase(${kind}): compile snapshot missing (model keys seen: ${window.__latticeBaseCompiles instanceof WeakMap ? "WeakMap" : typeof window.__latticeBaseCompiles})`);
+        const original = JSON.parse(stored),
           actual = JSON.parse(JSON.stringify(model));
         const a = kind === "bedrock" ? actual["minecraft:geometry"][0] : actual,
           b = kind === "bedrock" ? original["minecraft:geometry"][0] : original;
@@ -171,14 +173,14 @@ const assert = require("node:assert/strict");
       await new Promise((resolve) => setTimeout(resolve, 50));
       Canvas.updateAll();
       const authored = Group.all.map((g) => g.rotation.slice());
-      KasugaModelComponents.startPreview();
-      check(!!KasugaModelComponents.preview, "preview failed to start");
-      const previewStarted = KasugaModelComponents.preview;
+      LatticeModelComponents.startPreview();
+      check(!!LatticeModelComponents.preview, "preview failed to start");
+      const previewStarted = LatticeModelComponents.preview;
       await new Promise((resolve) => setTimeout(resolve, 600));
       // Also drive a frame explicitly: background rendering policies vary by host.
       for (let i = 0; i < 20; i++) {
         await new Promise((resolve) => setTimeout(resolve, 16));
-        KasugaModelComponents.preview?.tick();
+        LatticeModelComponents.preview?.tick();
       }
       const end = tip.mesh.getWorldPosition(new THREE.Vector3()),
         goal = target.mesh.getWorldPosition(new THREE.Vector3());
@@ -197,7 +199,7 @@ const assert = require("node:assert/strict");
       const originalNodes = Outliner.elements.length,
         baseModel = Codecs.project.compile({ raw: true });
       check(
-        KasugaModelComponents.preview === null,
+        LatticeModelComponents.preview === null,
         "export did not stop preview",
       );
       check(
@@ -215,14 +217,14 @@ const assert = require("node:assert/strict");
       // Format switching is part of host operation; the attachment itself must not touch base JSON.
       Formats.java_block.select();
       Canvas.updateAll();
-      KasugaModelComponents.startPreview();
+      LatticeModelComponents.startPreview();
       check(
         tip.mesh
           .getWorldPosition(new THREE.Vector3())
           .distanceTo(target.mesh.getWorldPosition(new THREE.Vector3())) < 0.05,
         "Java hierarchy preview IK",
       );
-      KasugaModelComponents.stopPreview();
+      LatticeModelComponents.stopPreview();
       const java = Codecs.java_block.compile({ raw: true });
       check(
         java.lattice.bindings.length === Cube.all.length,
@@ -247,20 +249,20 @@ const assert = require("node:assert/strict");
       ]) {
         newProject(kind === "java" ? Formats.java_block : Formats.bedrock);
         codec.parse(JSON.parse(JSON.stringify(document)), "smoke/model.json");
-        const restored = KasugaModelComponents.capture();
+        const restored = LatticeModelComponents.capture();
         check(restored.emitters.length === 1, `${kind}: emitter round trip`);
         check(
           restored.bones.some((b) => b.components.ik),
           `${kind}: IK round trip`,
         );
-        KasugaModelComponents.validate(restored);
+        LatticeModelComponents.validate(restored);
       }
       const saved = Codecs.project.compile({ raw: true });
       const bone = Group.all.find((g) => g.name === "tail");
       bone.select();
-      BarItems.kasuga_physics.click();
-      check(Modes.id === "kasuga_physics_mode", "physics mode failed");
-      const panel = KasugaModelComponents.configPanel;
+      BarItems.lattice_physics.click();
+      check(Modes.id === "lattice_physics_mode", "physics mode failed");
+      const panel = LatticeModelComponents.configPanel;
       check(panel.node.isConnected, "persistent panel missing");
       const mass = panel.node.querySelector(
         '[data-field="mass"] input[type="number"]',
@@ -271,8 +273,8 @@ const assert = require("node:assert/strict");
       check(bone.lattice_components.physics.mass === 2, "physics panel save");
       const endBone = Group.all.find((g) => g.name === "tip");
       endBone.select();
-      BarItems.kasuga_ik.click();
-      check(Modes.id === "kasuga_ik_mode", "IK mode failed");
+      LatticeModelComponents.enterConfigMode("ik");
+      check(Modes.id === "lattice_ik_mode", "IK mode failed");
       check(
         !panel.node.querySelector('[data-field="iterations"]') &&
           !panel.node.querySelector('[data-field="target"]') &&
@@ -286,78 +288,15 @@ const assert = require("node:assert/strict");
         "IK mode must render only the lib IK panel",
       );
       check(
-        KasugaModelComponents.editor.bones.length === Group.all.length,
+        LatticeModelComponents.editor.bones.length === Group.all.length,
         "bone handles missing",
       );
-      // Exercise the real save callback while giving the web host a deterministic desktop filesystem.
-      const originalRequire = window.require,
-        originalIsApp = window.isApp;
-      const files = new Map(),
-        dirs = new Set(["/", "/preview-pack"]);
-      window.require = (id) =>
-        id === "path"
-          ? {
-              sep: "/",
-              isAbsolute: (p) => p.startsWith("/"),
-              resolve: (...parts) =>
-                "/" +
-                parts
-                  .join("/")
-                  .split("/")
-                  .filter(Boolean)
-                  .reduce((out, part) => {
-                    if (part === "..") out.pop();
-                    else if (part !== ".") out.push(part);
-                    return out;
-                  }, [])
-                  .join("/"),
-              dirname: (p) => p.slice(0, p.lastIndexOf("/")) || "/",
-              join: (...parts) => parts.join("/"),
-            }
-          : {
-              existsSync: (p) => files.has(p) || dirs.has(p),
-              lstatSync: () => ({ isSymbolicLink: () => false }),
-              mkdirSync: (p) => dirs.add(p),
-              readFileSync: (p) => files.get(p),
-              writeFileSync: (p, value) => files.set(p, value),
-              renameSync: (a, b) => {
-                files.set(b, files.get(a));
-                files.delete(a);
-              },
-              unlinkSync: (p) => files.delete(p),
-            };
-      window.isApp = true;
-      Project.save_path = "/preview-author.bbmodel";
-      localStorage.setItem(
-        "lattice_live:/preview-author.bbmodel",
-        JSON.stringify({
-          enabled: true,
-          directory: "/preview-pack",
-          resource: "smoke:models/live.bbmodel",
-          format: "project",
-        }),
-      );
-      Blockbench.dispatchEvent("select_project", { project: Project });
-      window.isApp = false;
-      const oldAddRecent = window.addRecentProject,
-        oldThumbnail = window.updateRecentProjectThumbnail;
-      window.addRecentProject = () => {};
-      window.updateRecentProjectThumbnail = () => {};
-      Codecs.project.afterSave("/preview-author.bbmodel");
-      const live = JSON.parse(
-        files.get("/preview-pack/assets/smoke/models/live.bbmodel"),
-      );
+      // The legacy manual sync save callback (localStorage lattice_live:<path>)
+      // was removed; only the per-project live session publishes on save now.
       check(
-        live.lattice.bones.some(
-          (b) => b.components.physics?.mass === 2 && b.name === "tail",
-        ),
-        "save hook did not publish updated physics",
-      );
-      const oldMarker = files.get("/preview-pack/.lattice-sync.json");
-      Codecs.project.afterSave("/preview-author.bbmodel");
-      check(
-        oldMarker !== files.get("/preview-pack/.lattice-sync.json"),
-        "save hook did not advance generation",
+        !localStorage.getItem("lattice_live:/preview-author.bbmodel") &&
+          !BarItems.lattice_ik,
+        "legacy manual sync must be fully removed",
       );
       // New default per-project panel: every ModelProject.all row, conflict UI,
       // runtime-only auto toggle and close/reopen reset.
@@ -368,10 +307,10 @@ const assert = require("node:assert/strict");
       duplicate.save_path = "/other/preview-author.bbmodel";
       duplicate.saved = true;
       window.isApp = true;
-      KasugaModelComponents.refreshConfig(true);
+      LatticeModelComponents.refreshConfig(true);
       check(panel.name === "LATTICE", "panel title must be LATTICE");
       const tabBar = panel.node.children[0];
-      check(tabBar && tabBar.className.includes("kasuga-tabs"), "tab bar must be the first panel child");
+      check(tabBar && tabBar.className.includes("lattice-tabs"), "tab bar must be the first panel child");
       check(
         JSON.stringify([...tabBar.children].map((node) => node.textContent)) ===
           JSON.stringify(["IK 配置", "物理配置", "同步设置"]),
@@ -390,7 +329,7 @@ const assert = require("node:assert/strict");
           !panel.node.querySelector('[data-action="apply"]'),
         "sync tab must show only sync content with an active state",
       );
-      const liveDetails = panel.node.querySelector('.kasuga-live-sync[data-section="live-sync"]');
+      const liveDetails = panel.node.querySelector('.lattice-live-sync[data-section="live-sync"]');
       check(liveDetails, "live sync panel missing in sync tab");
       check(
         panel.node.querySelector('[data-action="live-service-status"]')?.textContent === "同步服务未启动" &&
@@ -400,31 +339,31 @@ const assert = require("node:assert/strict");
       check(
         panel.node.querySelector('[data-action="live-port-input"]') &&
           panel.node.querySelector(
-            ".kasuga-live-port-field .kasuga-label",
+            ".lattice-live-port-field .lattice-label",
           )?.textContent === "端口号" &&
           panel.node.querySelector(
-            ".kasuga-live-port-field .numeric_input input.dark_bordered.focusable_input",
+            ".lattice-live-port-field .numeric_input input.dark_bordered.focusable_input",
           ) &&
           panel.node.querySelector(
-            ".kasuga-live-gameid-field .kasuga-label",
+            ".lattice-live-gameid-field .lattice-label",
           )?.textContent === "游戏内id" &&
           panel.node.querySelector(
-            ".kasuga-live-gameid-field input.dark_bordered.focusable_input.kasuga-live-gameid-input",
+            ".lattice-live-gameid-field input.dark_bordered.focusable_input.lattice-live-gameid-input",
           ) &&
           panel.node.querySelector(
-            ".kasuga-live-preview-field .kasuga-label",
+            ".lattice-live-preview-field .lattice-label",
           )?.textContent === "预览命令" &&
           panel.node.querySelector(
-            ".kasuga-live-preview-field input.dark_bordered.focusable_input.kasuga-live-command-input",
+            ".lattice-live-preview-field input.dark_bordered.focusable_input.lattice-live-command-input",
           ) &&
           panel.node.querySelector('[data-action="restart-live-service"]')?.textContent === "重启同步服务" &&
           panel.node.querySelector('[data-action="choose-client"]')?.textContent === "选择客户端" &&
           !panel.node.querySelector('[data-action="batch-sync"]') &&
           !panel.node.querySelector('[data-action="live-command"]') &&
           !/游戏内执行|同步全部已启用工程|（弹窗）/.test(panel.node.textContent),
-        "sync panel fields must reuse IK kasuga-field/kasuga-label and native input controls",
+        "sync panel fields must reuse IK lattice-field/lattice-label and native input controls",
       );
-      let liveRows = [...panel.node.querySelectorAll(".kasuga-live-project")];
+      let liveRows = [...panel.node.querySelectorAll(".lattice-live-project")];
       check(
         liveRows.length === 1 &&
           liveRows[0].dataset.savePath === "/preview-author.bbmodel" &&
@@ -434,11 +373,11 @@ const assert = require("node:assert/strict");
       check(
         /冲突/.test(liveRows[0].textContent) &&
           !/保存路径|映射资源/.test(liveRows[0].textContent) &&
-          !liveRows[0].querySelector(".kasuga-live-project-path") &&
-          !liveRows[0].querySelector(".kasuga-live-resource"),
+          !liveRows[0].querySelector(".lattice-live-project-path") &&
+          !liveRows[0].querySelector(".lattice-live-resource"),
         "duplicate mapped resource names must mark the current project conflicted without paths/resources",
       );
-      const currentRow = () => panel.node.querySelector(".kasuga-live-project");
+      const currentRow = () => panel.node.querySelector(".lattice-live-project");
       const autoBox = currentRow().querySelector('[data-action="toggle-auto-sync"]');
       check(autoBox && !autoBox.checked, "auto sync must default to off");
       check(
@@ -460,40 +399,189 @@ const assert = require("node:assert/strict");
       );
       ModelProject.all.splice(ModelProject.all.indexOf(duplicate), 1);
       Blockbench.dispatchEvent("close_project", { project: duplicate });
-      KasugaModelComponents.refreshConfig(true);
+      LatticeModelComponents.refreshConfig(true);
       await settle();
       check(
         !/冲突/.test(currentRow().textContent),
         "closing the conflicting project must clear the conflict",
       );
+
+      // Permission denied on the first service start must not poison the
+      // existing session: retrying after permissions are granted must bind
+      // that same session to the newly created server.
+      const liveSession = LatticeModelComponents.liveSession;
+      check(liveSession, "sync panel must have created a live session");
+      check(!LatticeModelComponents.liveServer, "service must not start without Node permissions");
+      check(liveSession.getView().server === null, "session must not bind a null server snapshot");
+      panel.node.querySelector('[data-action="restart-live-service"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await settle();
+      check(
+        !LatticeModelComponents.liveServer &&
+          liveSession.getView().server === null &&
+          /权限/.test(panel.node.querySelector('[data-action="live-service-message"]')?.textContent || panel.node.textContent),
+        "denied permission retry must report the permission error without creating a server",
+      );
+      const fakeServers = [];
+      window.__fakeLive = {
+        http: {
+          createServer(handler) {
+            const listeners = new Map();
+            const server = {
+              _handler: handler,
+              _port: null,
+              listening: false,
+              on(type, fn) {
+                const list = listeners.get(type) || [];
+                list.push(fn);
+                listeners.set(type, list);
+                return server;
+              },
+              once(type, fn) {
+                const wrapped = (...args) => {
+                  server.removeListener(type, wrapped);
+                  fn(...args);
+                };
+                return server.on(type, wrapped);
+              },
+              removeListener(type, fn) {
+                const list = listeners.get(type);
+                if (list) {
+                  const index = list.indexOf(fn);
+                  if (index >= 0) list.splice(index, 1);
+                }
+                return server;
+              },
+              listen(port, host, callback) {
+                setTimeout(() => {
+                  if (window.__fakeLiveListenError) {
+                    const error = window.__fakeLiveListenError;
+                    window.__fakeLiveListenError = null;
+                    for (const fn of (listeners.get("error") || []).slice())
+                      fn(error);
+                    return;
+                  }
+                  server.listening = true;
+                  server._port = port;
+                  for (const fn of (listeners.get("listening") || []).slice())
+                    fn();
+                  if (typeof callback === "function") callback();
+                }, 0);
+                return server;
+              },
+              close(callback) {
+                server.listening = false;
+                setTimeout(() => {
+                  if (typeof callback === "function") callback();
+                }, 0);
+                return server;
+              },
+              closeIdleConnections() {},
+              closeAllConnections() {},
+              address() {
+                return { port: server._port || 0, address: "127.0.0.1", family: "IPv4" };
+              },
+            };
+            fakeServers.push(server);
+            return server;
+          },
+        },
+        fs: {},
+        path: {},
+        crypto: {},
+      };
+      window.require = (name) =>
+        name === "http"
+          ? window.__fakeLive.http
+          : name === "fs"
+            ? window.__fakeLive.fs
+            : name === "path"
+              ? window.__fakeLive.path
+              : name === "crypto"
+                ? window.__fakeLive.crypto
+                : null;
+      panel.node.querySelector('[data-action="restart-live-service"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      await settle();
+      check(
+        fakeServers.length === 1 && LatticeModelComponents.liveServer?.listening === true &&
+          liveSession.server === LatticeModelComponents.liveServer,
+        "restart after permission grant must start the service on the existing session",
+      );
+      const recoveredView = liveSession.getView();
+      check(
+        recoveredView.server?.listening === true &&
+          panel.node.querySelector('[data-action="live-service-status"]')?.textContent === "同步服务已启动",
+        "sync panel must reflect the late-started service",
+      );
+      check(
+        localStorage.getItem("lattice_live:port") === "48721",
+        "successful restart must persist the applied port",
+      );
+      const recoveredBatch = liveSession.batchSync();
+      check(
+        recoveredBatch.ok === false && /未连接游戏客户端/.test(recoveredBatch.error || ""),
+        "manual/batch sync path must see the late-started service instead of reporting it stopped: " +
+          JSON.stringify(recoveredBatch),
+      );
+      // A failed port apply must not persist the rejected port.
+      const portInput = panel.node.querySelector(
+        ".lattice-live-port-field .numeric_input input",
+      );
+      check(portInput, "port numeric input missing");
+      portInput.value = "48999";
+      portInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await settle();
+      window.__fakeLiveListenError = Object.assign(new Error("fake busy"), { code: "EADDRINUSE" });
+      panel.node.querySelector('[data-action="restart-live-service"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      await settle();
+      check(
+        localStorage.getItem("lattice_live:port") === "48721" &&
+          panel.node.querySelector('[data-action="live-service-status"]')?.textContent === "同步服务未启动",
+        "failed port apply must restore the previously stored port: " +
+          localStorage.getItem("lattice_live:port"),
+      );
       Blockbench.dispatchEvent("close_project", { project: Project });
-      KasugaModelComponents.refreshConfig(true);
+      LatticeModelComponents.refreshConfig(true);
       await settle();
       check(
         !currentRow().querySelector('[data-action="toggle-auto-sync"]').checked &&
           currentRow().querySelector('[data-action="project-status"]').textContent === "未同步",
         "closing and reopening a project must reset runtime sync state",
       );
-      physicsTabButton.click();
+      Group.all.find((g) => g.name === "base")?.select();
+      const restoredPhysicsButton = panel.node.querySelector('[data-action="physics-mode"]');
+      restoredPhysicsButton.click();
+      const activePhysicsButton = panel.node.querySelector('[data-action="physics-mode"]');
       check(
-        physicsTabButton.className.includes("is-active") &&
+        activePhysicsButton.className.includes("is-active") &&
           panel.node.querySelector('[data-action="apply"]') &&
-          !panel.node.querySelector('.kasuga-live-sync[data-section="live-sync"]'),
+          !panel.node.querySelector('.lattice-live-sync[data-section="live-sync"]'),
         "switching back to physics tab must restore physics content",
       );
-      window.require = originalRequire;
-      window.isApp = originalIsApp;
-      window.addRecentProject = oldAddRecent;
-      window.updateRecentProjectThumbnail = oldThumbnail;
       Locator.all.find((l) => l.lattice_emitter?.particle).select();
-      BarItems.kasuga_edit_emitter.click();
-      check(Dialog.open?.id === "kasuga_emitter", "emitter dialog failed");
-      Dialog.open.setFormValues({ color: "#22aaff", speed: 9 });
-      Dialog.open.confirm();
+      // Emitters are edited through the native element panel; drive its nested
+      // form inputs through the native FormElement API.
+      const emitterFields =
+        Interface.Panels.element.form.form_data["locator__lattice_emitter"]
+          .nested;
+      check(emitterFields, "element panel must show the emitter fields");
+      check(
+        emitterFields.form_data.rate && emitterFields.form_data.color,
+        "emitter fields missing in element panel",
+      );
+      emitterFields.form_data.color.colorpicker.set("#22aaff");
+      emitterFields.form_data.speed.setValue(9);
+      emitterFields.form_data.speed.change();
       check(
         Locator.all.find((l) => l.lattice_emitter?.particle).lattice_emitter
           .particle.color === "#22aaff",
-        "emitter dialog save",
+        "element panel emitter save",
+      );
+      check(
+        emitterFields.form_data.space.getValue() === "world",
+        "emitter space field must render in the element panel",
       );
       const before = bone.lattice_components.physics.mass;
       Undo.initEdit({ groups: [bone] });
@@ -506,14 +594,14 @@ const assert = require("node:assert/strict");
       );
       Undo.redo();
       check(bone.lattice_components.physics.mass === 5, "Redo lost Property");
-      KasugaModelComponents.startPreview();
+      LatticeModelComponents.startPreview();
       newProject(Formats.java_block);
       check(
-        KasugaModelComponents.preview === null,
+        LatticeModelComponents.preview === null,
         "project switch leaked preview",
       );
       check(
-        !KasugaModelComponents.capture().emitters.length,
+        !LatticeModelComponents.capture().emitters.length,
         "project data leaked",
       );
       Codecs.project.parse(saved);
@@ -525,7 +613,7 @@ const assert = require("node:assert/strict");
       quickEnd.lattice_components = { custom: { keep: true } };
       Canvas.updateAll();
       quickEnd.select();
-      KasugaModelComponents.enterConfigMode("ik");
+      LatticeModelComponents.enterConfigMode("ik");
       check(
         !/legacy IK|目标骨骼|链根骨骼|一键创建 IK 目标|菱形闭环/.test(panel.node.textContent),
         "empty IK mode must not show legacy IK UI",
@@ -538,8 +626,8 @@ const assert = require("node:assert/strict");
           !panel.node.querySelector('[data-field="iterations"]'),
         "legacy IK controls must be removed from IK mode",
       );
-      check(BarItems.kasuga_ik_add, "lib IK add toolbar must be mounted");
-      BarItems.kasuga_ik_add.click();
+      check(BarItems.lattice_ik_add, "lib IK add toolbar must be mounted");
+      BarItems.lattice_ik_add.click();
       check(
         Dialog.open?.title?.includes("新建 lib IK"),
         "lib IK add dialog must open from the empty panel",
@@ -560,15 +648,15 @@ const assert = require("node:assert/strict");
           quickEnd.lattice_components.custom.keep,
         "lib IK creation must not write or drop legacy components",
       );
-      KasugaModelComponents.validate(KasugaModelComponents.capture());
+      LatticeModelComponents.validate(LatticeModelComponents.capture());
       quickRoot.select();
       quickMid.multiSelect();
       updateSelection();
-      KasugaModelComponents.enterConfigMode("physics");
+      LatticeModelComponents.enterConfigMode("physics");
       panel.node.querySelector('[data-action="enable-physics"]').click();
       check(quickRoot.lattice_components.physics && quickMid.lattice_components.physics, "quick physics batch failed");
       quickMid.lattice_components.physics.size = [2, 7, 2];
-      KasugaModelComponents.refreshConfig(true);
+      LatticeModelComponents.refreshConfig(true);
       const quickMass = panel.node.querySelector('[data-field="mass"] input[type="number"]');
       quickMass.value = "3";
       quickMass.dispatchEvent(new Event("input"));
@@ -577,7 +665,7 @@ const assert = require("node:assert/strict");
       check(quickMid.lattice_components.physics.size.join() === "2,7,2", "quick batch overwrote untouched mixed values");
       Undo.undo();
       check(quickRoot.lattice_components.physics.mass === 1 && quickMid.lattice_components.physics.mass === 1, "quick batch undo was not atomic");
-      KasugaModelComponents.validate(KasugaModelComponents.capture());
+      LatticeModelComponents.validate(LatticeModelComponents.capture());
       newProject(Formats.bedrock);
       const diamondTarget = new Group({name:"diamond_target",origin:[0,16,0]}).init(), ends = [];
       for (const [label,sign] of [["a",1],["b",-1]]) {
@@ -587,7 +675,7 @@ const assert = require("node:assert/strict");
         end.lattice_components={ik:{target:diamondTarget.uuid,links:[{bone:base.uuid},{bone:mid.uuid}],iterations:64,tolerance:0.001,max_step:180}};
         ends.push(end);
       }
-      ends[0].select();ends[1].multiSelect();updateSelection();KasugaModelComponents.enterConfigMode("ik");
+      ends[0].select();ends[1].multiSelect();updateSelection();LatticeModelComponents.enterConfigMode("ik");
       check(
         !panel.node.querySelector('[data-action="diamonds"]') &&
           !panel.node.textContent.includes("菱形闭环"),
@@ -598,7 +686,7 @@ const assert = require("node:assert/strict");
         ...Project.lattice_metadata,
         diamonds: [{ id: "closed", first: ends[0].uuid, second: ends[1].uuid, iterations: 64, tolerance: 0.01 }],
       };
-      KasugaModelComponents.startPreview();KasugaModelComponents.preview.tick(1/30);
+      LatticeModelComponents.startPreview();LatticeModelComponents.preview.tick(1/30);
       check(ends[0].mesh.getWorldPosition(new THREE.Vector3()).distanceTo(ends[1].mesh.getWorldPosition(new THREE.Vector3())) < 0.02, "Blockbench diamond did not close");
       const diamondSaved=Codecs.project.compile({raw:true}).lattice;
       check(diamondSaved.diamonds.length===1,"codec lost diamond definition");
@@ -606,20 +694,20 @@ const assert = require("node:assert/strict");
       const imported=new Map();
       for(const definition of diamondSaved.bones)imported.set(definition.id,
         new Group({name:definition.name,origin:definition.pivot}).addTo(imported.get(definition.parent)||"root").init());
-      KasugaModelComponents.hydrate(diamondSaved,"bedrock");
-      KasugaModelComponents.validate(KasugaModelComponents.capture());
+      LatticeModelComponents.hydrate(diamondSaved,"bedrock");
+      LatticeModelComponents.validate(LatticeModelComponents.capture());
       check(Project.lattice_metadata.diamonds[0].first===Group.all.find((g)=>g.name==="a_end").uuid,"diamond references were not remapped to native bones");
-      KasugaModelComponents.startPreview();
-      Plugins.registered.kasuga_model_components.onunload();
+      LatticeModelComponents.startPreview();
+      Plugins.registered.lattice_model_components.onunload();
       check(
         !Canvas.scene.children.some(
           (o) => o.name === "Lattice component preview",
         ),
         "unload leaked scene objects",
       );
-      check(!BarItems.kasuga_ik, "unload leaked action");
+      check(!BarItems.lattice_ik, "unload leaked action");
       check(
-        !Modes.options.kasuga_ik_mode && !Interface.Panels.kasuga_components,
+        !Modes.options.lattice_ik_mode && !Interface.Panels.lattice_model_components,
         "unload leaked configuration UI",
       );
       return {
@@ -633,7 +721,7 @@ const assert = require("node:assert/strict");
       };
     });
     const out =
-      process.env.KASUGA_SMOKE_OUTPUT || "/private/tmp/kasuga-blockbench-smoke";
+      process.env.LATTICE_SMOKE_OUTPUT || "/private/tmp/lattice-blockbench-smoke";
     fs.mkdirSync(out, { recursive: true });
     for (const [format, document] of Object.entries(result.captures))
       fs.writeFileSync(

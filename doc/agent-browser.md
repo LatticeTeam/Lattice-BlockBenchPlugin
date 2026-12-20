@@ -1,6 +1,6 @@
 # Agent 浏览器工作流
 
-`tools/agent-browser.cjs` 让 agent 一条命令完成：准备并启动**网页版 Blockbench**（本地静态服务）→ 启动 Playwright 浏览器 → 自动加载当前工作区的 `kasuga_model_components.js` → 运行自定义 Playwright 脚本（真实点击、输入、`page.evaluate`、截图、收集 console/pageerror）→ 清理浏览器、临时 profile 和临时服务。
+`tools/agent-browser.cjs` 让 agent 一条命令完成：准备并启动**网页版 Blockbench**（本地静态服务）→ 启动 Playwright 浏览器 → 自动加载当前工作区的 `lattice_model_components.js` → 运行自定义 Playwright 脚本（真实点击、输入、`page.evaluate`、截图、收集 console/pageerror）→ 清理浏览器、临时 profile 和临时服务。
 
 默认不依赖任何本机 Blockbench 路径：首次使用会从官方仓库 `https://github.com/JannisX11/blockbench.git` 浅克隆 tag `v5.2.4` 到 `build/agent-browser/blockbench-src`（需要 `git` 与网络），再把源码复制到 `build/agent-browser/blockbench-web` 并运行 `npm ci --ignore-scripts` + `node build.js --target=web`。克隆与 web 构建按 ref 和 commit 缓存并自动复用，`.agent-build.json` 记录来源类型、URL、ref 与 commit（旧格式缓存会自动失效重建）；`--rebuild` 可强制重建。
 
@@ -10,10 +10,10 @@
 # 1. 跑仓库自带的真实 UI 示例（headless）
 npm run agent:browser:example
 # 等价于
-node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs
+node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs
 
 # 2. 有头模式查看真实浏览器
-node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs --headed
+node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs --headed
 
 # 3. 启动常驻 web 服务，供多次脚本或现有 host 测试复用
 npm run agent:browser:serve
@@ -67,7 +67,7 @@ node tools/agent-browser.cjs <command> [options]
 
 `run` 默认行为：
 - headless 浏览器；`--headed` 或 `AGENT_BROWSER_HEADED=1` 改为有头。
-- 自动加载 `<repo>/kasuga_model_components.js`（`--plugin` 可换文件，`--no-plugin` 跳过）。
+- 自动加载 `<repo>/lattice_model_components.js`（`--plugin` 可换文件，`--no-plugin` 跳过）。
 - 等 Blockbench 就绪、等待 `Plugins.loading_promise`、自动接受确认对话框。
 - 页面出现未捕获 `pageerror` 默认判定失败；`console.error` 只记录（`--fail-on-console-error` 可改为失败）。网页 Blockbench 自身的 analytics CORS / service worker 404 噪声不会导致插件加载误报。
 - 插件加载失败（语法错误、onload 抛错、未注册全局对象）会打印具体 `console.error`/缺失项并以非零退出码结束。
@@ -90,8 +90,8 @@ module.exports = async ({ page, shot, writeJson, log }) => {
     bone.select();
   });
   await page.locator("#mode_selector li").filter({ hasText: "IK 配置模式" }).click();
-  await page.locator("#panel_kasuga_components").waitFor({ state: "visible" });
-  assert.match(await page.locator("#panel_kasuga_components").innerText(), /IK 预览/);
+  await page.locator("#panel_lattice_model_components").waitFor({ state: "visible" });
+  assert.match(await page.locator("#panel_lattice_model_components").innerText(), /IK 预览/);
   const image = await shot("panel"); // → <outputDir>/panel.png
   writeJson("extra.json", { image });
   return { ok: true };
@@ -113,7 +113,7 @@ module.exports = async ({ page, shot, writeJson, log }) => {
 | `waitForBlockbenchReady()` | 再次等待 Blockbench 就绪 |
 | `allowPageErrors` / `failOnConsoleError` | 脚本内临时修改是否因 pageerror / console.error 失败 |
 
-可通过 `page.evaluate` 调用插件暴露的 `window.KasugaModelComponents`、Blockbench 的 `Codecs`/`Formats`/`Group`/`Cube`/`BarItems`/`Dialog` 等，也可以像真实用户一样用 Playwright 点击面板、切换模式、填表单、上传/打开模型文件、拖拽、截图。参考完整示例：`tools/examples/kasuga-panel-smoke.cjs`。
+可通过 `page.evaluate` 调用插件暴露的 `window.LatticeModelComponents`、Blockbench 的 `Codecs`/`Formats`/`Group`/`Cube`/`BarItems`/`Dialog` 等，也可以像真实用户一样用 Playwright 点击面板、切换模式、填表单、上传/打开模型文件、拖拽、截图。参考完整示例：`tools/examples/lattice-panel-smoke.cjs`。
 
 ## 产物与失败定位
 

@@ -84,7 +84,10 @@ function parseArgs(argv) {
     let key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
     let value = eq >= 0 ? arg.slice(eq + 1) : undefined;
     if (BOOLEAN_FLAGS.has(key)) {
-      opts[key] = value === undefined ? true : value !== "false" && value !== "0";
+      const enabled = value === undefined ? true : value !== "false" && value !== "0";
+      opts[key] = enabled;
+      const camelKey = key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+      if (camelKey !== key) opts[camelKey] = enabled;
     } else if (VALUE_FLAGS.has(key)) {
       if (value === undefined) {
         if (i + 1 >= argv.length) throw Error(`Missing value for --${key}`);
@@ -118,7 +121,7 @@ Common options:
   --url <url>            Use an existing Blockbench web service instead of starting one
   --port <n>             Web server port (default: env BLOCKBENCH_WEB_PORT or 8794)
   --host <addr>          Bind address (default: 127.0.0.1)
-  --plugin <path>        Plugin file to load (default: <repo>/kasuga_model_components.js)
+  --plugin <path>        Plugin file to load (default: <repo>/lattice_model_components.js)
   --no-plugin            Skip loading the plugin before running the script
   --out <dir>            Output directory (default: build/agent-browser/runs/<time>-<script>)
   --source <dir>         Existing local Blockbench checkout (skips clone; env BLOCKBENCH_SRC)
@@ -157,7 +160,7 @@ Environment:
 Examples:
   npm run agent:browser:serve
   npm run agent:browser:example
-  node tools/agent-browser.cjs run tools/examples/kasuga-panel-smoke.cjs --headed
+  node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs --headed
   node tools/agent-browser.cjs run my-test.cjs --url http://127.0.0.1:8794/
   node tools/agent-browser.cjs stop
 `;
