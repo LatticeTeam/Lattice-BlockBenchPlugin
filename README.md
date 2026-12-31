@@ -38,6 +38,19 @@ npm run record-demo
 
 旧版连杆控制点、`components.ik` 与菱形闭环的界面编辑均已移除；已有旧版数据仍按原样加载、预览和导出，但不再提供新建或修改入口。物理配置页签可打开“只显示所选与关联骨骼”。旧版 IK 是固定杆长的旋转 IK；新模型请使用 lib IK，套筒与活塞需要先拆成独立组并标定枢轴。
 
+## 模型蒙皮
+
+打开[蒙皮示例](examples/skinned-ribbon.bbmodel)，切到动画模式播放 `bend`。网格两端分别跟随 `lower` 和 `upper`，中间三排顶点对 `upper` 的权重依次为 25%、50%、75%。
+
+1. 在支持 Mesh 的工程中进入编辑模式。选择一个网格的顶点，或切到物体选择模式选中整个网格。需要柔性变形的立方体可先转换为网格并在关节附近加边。
+2. 打开 **工具 → Lattice：模型蒙皮**，也可以从网格右键菜单进入。选择最多四根骨骼，填相对权重。比如填 1 和 3，确认后会保存为 25% 和 75%。
+3. 多选时，“统一设置”会覆盖所有选中顶点。“逐顶点保留最强四项并归一化”会分别整理每个顶点已有的权重。“清除权重”恢复父级绑定。每次确认可单独撤销。
+4. 保存为完整的 `.bbmodel`。游戏端需要支持蒙皮的 Lattice 加载器。Java 和 Bedrock 原生几何导出继续使用原有绑定方式。
+
+**原生 Armature** 适合用笔刷绘制权重。在通用模型里添加 Armature，把 Mesh 拖到 Armature 直属层级，使用 Blockbench 的自动计算权重或权重笔刷。插件直接读写原生骨骼的 `vertex_weights`。绘制后建议对整个网格执行逐顶点归一化，再到动画模式预览。
+
+**已有 Group 骨架** 可以直接使用现有的动画、IK 和物理组。保持网格在 Armature 外，使用不同的组名。开启 **工具 → Lattice：开始 / 停止预览** 查看变形。权重保存在 `lattice.skins`，按网格 UUID、顶点键、Group UUID 索引。改名不影响绑定。要把网格转入 Armature，先清除原有 Group 权重。
+
 ## QJ 模型教学与游戏对照
 
 私有模型不入库。准备、录像与检查使用 `test/qj-*.cjs`，默认输出到忽略的 `build/reports/qj-demo/`，详见 [QJ 复现步骤](doc/qj-demo.md)。交付包含配置后的 bbmodel、中文字幕配音视频、资源包与实际客户端报告。结合杆调速位置作为主动输入保留；示例将原有公式采样成原生数值轨道，游戏不需要计算编辑器的 Molang 公式。
@@ -101,6 +114,12 @@ npm run agent:browser:example
 BLOCKBENCH_URL=http://127.0.0.1:8794 \
 NODE_PATH=/path/to/playwright/node_modules \
 npm run test:host
+```
+
+蒙皮宿主测试覆盖原生 Armature 和 Group、顶点选择、撤销重做、动画变形、保存重开及卸载清理。输出的两个工程和编辑界面截图在 `build/reports/skin/`。
+
+```sh
+BLOCKBENCH_URL=http://127.0.0.1:8794 NODE_PATH=/path/to/playwright/node_modules npm run test:skin
 ```
 
 光源放置、调色、原生移动 Undo/Redo、复制、bbmodel 往返及预览清理：

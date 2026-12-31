@@ -44,6 +44,30 @@ const rig = () => ({
   bindings: [],
   emitters: [],
 });
+test("skinning normalizes the four strongest weights, retaining outliner order for ties", () => {
+  const entries = [["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 1], ["", 9], ["zero", 0]];
+  assert.deepEqual(core.skinWeights(entries), {d: .4, c: .3, b: .2, a: .1});
+  assert.deepEqual(core.skinWeights([["a", 0]]), {});
+  assert.throws(() => core.skinWeights([["a", 1], ["a", 2]]));
+  for (const bad of [-1, NaN, Infinity, "1"]) assert.throws(() => core.skinWeights([["a", bad]]));
+});
+
+test("mesh weights preserve native geometry and reject invalid Group bindings", () => {
+  const data = rig();
+  data.skins = {mesh: {v1: {base: .25, tip: .75}}};
+  const model = {elements: [{type: "mesh", uuid: "mesh", vertices: {v1: [1, 2, 3]}}]};
+  const original = structuredClone(model.elements);
+  core.attachExtension(model, core.validate(data), "bbmodel");
+  assert.deepEqual(model.elements, original);
+  delete model.lattice;
+  assert.deepEqual(core.readExtension(model, "bbmodel"), data);
+  for (const bad of [[], {}, {deleted: 1}, {base: 0}, {tip: -1}, {base: Infinity},
+    {base: 1, mid: 1, tip: 1, target: 1, extra: 1}]) {
+    data.skins.mesh.v1 = bad;
+    assert.throws(() => core.validate(data), /skins\.mesh\.v1/);
+  }
+});
+
 test("lights preserve color and authoring metadata and reject broken references or settings", () => {
   assert.equal(core.lightTint({color: "#22aaff"}), "#22aaff");
   assert.equal(core.lightTint({temperature: 2700}), "#ffa757");

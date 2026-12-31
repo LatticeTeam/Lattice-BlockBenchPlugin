@@ -1693,6 +1693,39 @@
       return { kind: "volumetric", range, length: 0 };
     return { kind: "point", range, length: 0 };
   }
+  // Blockbench can paint more influences than fit in the four GPU slots.
+  // Preserve the original order for ties, matching the armature's outliner order.
+  function skinWeights(entries) {
+    const weights = new Map();
+    for (const [id, value] of entries) {
+      finite(value, "蒙皮权重", 0);
+      if (!id || value === 0) continue;
+      if (weights.has(id)) throw Error("同一根骨骼只能选择一次。");
+      weights.set(id, value);
+    }
+    const strongest = [...weights].sort((a, b) => b[1] - a[1]).slice(0, 4);
+    const total = strongest.reduce((sum, entry) => sum + entry[1], 0);
+    finite(total, "蒙皮权重之和");
+    return Object.fromEntries(strongest.map(([id, weight]) => [id, weight / total]));
+  }
+  function validateSkins(skins, bones) {
+    if (skins === undefined) return;
+    const entries = (obj, path) => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw Error(path + ": expected object");
+      return Object.entries(obj);
+    };
+    for (const [mesh, vertices] of entries(skins, "skins")) {
+      for (const [key, weights] of entries(vertices, "skins." + mesh)) {
+        const path = `skins.${mesh}.${key}`;
+        const influences = entries(weights, path);
+        if (!influences.length || influences.length > 4) throw Error(path + ": expected 1–4 bones");
+        for (const [id, value] of influences) {
+          if (!bones.has(id)) throw Error(`${path}: missing bone ${id}`);
+          finite(value, path, Number.MIN_VALUE);
+        }
+      }
+    }
+  }
   function validate(data) {
     if (!data || data.version !== 1)
       throw Error("lattice.version: only version 1 is editable");
@@ -1714,6 +1747,7 @@
       bones.set(b.id, b);
       vector(b.pivot, `bones.${b.id}.pivot`);
     }
+    validateSkins(data.skins, bones);
     const ref = (id, path) => {
       if (!bones.has(id)) throw Error(`${path}: missing bone ${id}`);
       return bones.get(id);
@@ -2326,7 +2360,7 @@
     const destination =
       kind === "bedrock" ? model["minecraft:geometry"][0] : model;
     destination.lattice = clone(data);
-    if (kind === "bbmodel" && data.ik) {
+    if (kind === "bbmodel" && (data.ik || data.skins)) {
       model.unhandled_root_fields = { ...model.unhandled_root_fields, lattice: clone(data) };
     }
     return model;
@@ -4567,6 +4601,7 @@
   const LATTICE_SPOT_ANGLE_MAX = 89;
   const LATTICE_FORM_PATCH = Symbol("latticeFormPatch");
   const api = {
+    skinWeights,
     validate,
     applyComponentBatch,
     writeLivePack,
@@ -4869,7 +4904,23 @@
       ...(allowNone ? [["", "无"]] : []),
       ...groupList().filter(accept).map((g) => [g.uuid, g.name]),
     ]);
+  function captureSkins() {
+    const skins = {};
+    if (typeof Mesh === "undefined") return skins;
+    for (const mesh of Mesh.all) {
+      if (!mesh.lattice_weights) continue;
+      const vertices = {};
+      for (const [key, weights] of Object.entries(mesh.lattice_weights)) {
+        if (Object.hasOwn(mesh.vertices, key)) vertices[key] = {...weights};
+      }
+      if (!Object.keys(vertices).length) continue;
+      if (mesh.getArmature?.()) throw Error(`${mesh.name} 已有 Group 蒙皮，请移出 Armature 并清除 Group 权重后再绑定。`);
+      skins[mesh.uuid] = vertices;
+    }
+    return skins;
+  }
   function capture(includeIk = true) {
+    if (Project.lattice_skin_hydration_error) throw Error(Project.lattice_skin_hydration_error);
     if (includeIk && Project.lattice_ik_hydration_error) throw Error(Project.lattice_ik_hydration_error);
     const groups = groupList().filter((g) => g.export !== false),
       ids = new Set(groups.map((g) => g.uuid));
@@ -4909,6 +4960,9 @@
       lights,
       bindings: [],
     };
+    const skins = captureSkins();
+    if (Object.keys(skins).length) data.skins = skins;
+    else delete data.skins;
     if (!includeIk) delete data.ik;
     if (includeIk && Project.lattice_metadata?.ik) {
       data.ik = captureIk(Project.lattice_metadata.ik.asset, groupList());
@@ -4921,6 +4975,7 @@
     return (
       data.emitters.length ||
       data.lights.length ||
+      data.skins ||
       data.bones.some((b) => Object.keys(b.components).length) ||
       Object.keys(Project.lattice_metadata || {}).length
     );
@@ -4962,6 +5017,7 @@
   }
   function hydrate(data, kind) {
     stopPreview();
+    delete Project.lattice_skin_hydration_error;
     delete Project.lattice_ik_hydration_error;
     data = clone(data);
     Project.lattice_metadata = clone(data);
@@ -4971,6 +5027,21 @@
         data.bones.forEach(b => { delete b.ik_role; if (roles.has(b.id)) b.ik_role = roles.get(b.id); });
       }
       validate(data);
+      if (data.skins) {
+        const meshes = new Map(Mesh.all.map(mesh => [mesh.uuid, mesh]));
+        const groups = new Set(groupList().map(group => group.uuid));
+        for (const bone of data.bones) {
+          if (!groups.has(bone.id)) throw Error("skins: 找不到 Group " + bone.id);
+        }
+        for (const [id, vertices] of Object.entries(data.skins)) {
+          const mesh = meshes.get(id);
+          if (!mesh || mesh.getArmature?.()) throw Error("skins: 找不到可绑定的 Mesh " + id);
+          for (const key of Object.keys(vertices)) {
+            if (!Object.hasOwn(mesh.vertices, key)) throw Error(`skins.${id}: 找不到顶点 ${key}`);
+          }
+        }
+        for (const [id, vertices] of Object.entries(data.skins)) meshes.get(id).lattice_weights = clone(vertices);
+      }
       if (data.ik) {
         // Native bbmodel groups already exist at parsed; no UUID/name fallback.
         for (const b of data.bones)
@@ -4978,16 +5049,18 @@
         hydrateIk(data.ik, groupList());
       }
     } catch (error) {
+      if (data.skins && data.version === 1) Project.lattice_skin_hydration_error = error.message;
       if (data.ik) Project.lattice_ik_hydration_error = error.message;
       report(error);
       return;
     }
     Project.lattice_metadata = clone(data);
+    delete Project.lattice_metadata.skins;
     const mapping = new Map(),
       available = groupList().slice();
     for (const b of data.bones) {
       let g = available.find((g) => g.uuid === b.id) ||
-        (!data.ik && available.find((g) => g.name === b.name));
+        (!data.ik && !data.skins && available.find((g) => g.name === b.name));
       if (!g)
         g = new Group(
           {
@@ -5058,7 +5131,19 @@
   }
   function exportModel(kind, event) {
     if (preview?.libIk) preview.restore(); else stopPreview();
+    // The Mesh property is for native Undo/duplicate. Keep only the UUID keyed
+    // extension in the file, leaving the codec's element schema unchanged.
+    if (kind === "bbmodel") {
+      for (const element of event.model.elements || []) {
+        if (element.type === "mesh") delete element.lattice_weights;
+      }
+    }
     let data = capture();
+    if (kind === "bbmodel" && !data.skins && event.model.unhandled_root_fields?.lattice?.skins) {
+      event.model.unhandled_root_fields = {...event.model.unhandled_root_fields};
+      delete event.model.unhandled_root_fields.lattice;
+    }
+    if (data.skins && kind !== "bbmodel") throw Error("蒙皮网格请保存为 .bbmodel。");
     if (!active(data)) return;
     if (data.version !== 1) {
       if (kind === "bedrock")
@@ -10144,6 +10229,74 @@
     Project.saved = false;
   }
 
+  let skinDialog;
+  function editSkin() {
+    stopPreview();
+    if (Mesh.selected.length !== 1) throw Error("请在编辑模式下选择一个 Mesh 网格。立方体可先转换为网格。");
+    const mesh = Mesh.selected[0];
+    const keys = BarItems.selection_mode.value === "object"
+      ? Object.keys(mesh.vertices) : mesh.getSelectedVertices().slice();
+    if (!keys.length) throw Error("请先选择顶点，或切换到物体选择模式编辑整个网格。");
+    const armature = mesh.getArmature?.();
+    const bones = armature ? armature.getAllBones() : groupList().filter(g => g.export !== false);
+    if (!bones.length && !Object.keys(mesh.lattice_weights || {}).length) {
+      throw Error("请先添加骨骼组，或在自由模型中将网格拖入含骨骼的 Armature。");
+    }
+    const options = Object.fromEntries([["", "未使用"], ...bones.map(b => [b.uuid, b.name])]);
+    const current = key => skinWeights(armature
+      ? bones.map(b => [b.uuid, b.getVertexWeight(mesh, key)])
+      : Object.entries(mesh.lattice_weights?.[key] || {}));
+    const first = current(keys[0]);
+    const mixed = keys.some(key => JSON.stringify(current(key)) !== JSON.stringify(first));
+    const rows = mixed ? [] : Object.entries(first);
+    const form = {
+      operation: {type: "select", label: mixed ? "权重不同" : "操作",
+        options: {set: "统一设置并归一化", normalize: "逐顶点保留最强四项并归一化", clear: "清除权重，恢复父级绑定"},
+        value: mixed ? "normalize" : "set"},
+    };
+    for (let i = 0; i < 4; i++) {
+      const [id, weight] = rows[i] || [];
+      form["bone" + i] = {type: "select", label: "骨骼 " + (i + 1), options,
+        value: id ?? (i === 0 ? bones[0]?.uuid : ""), condition: f => f.operation === "set"};
+      form["weight" + i] = {type: "number", label: "权重 " + (i + 1), min: 0, step: .01,
+        value: weight ?? (i === 0 ? 1 : 0), condition: f => f.operation === "set"};
+    }
+    skinDialog?.delete();
+    skinDialog = new Dialog({
+      id: "lattice_skin", title: `模型蒙皮 · ${armature ? "Armature" : "Group"} · ${keys.length} 个顶点`,
+      form,
+      onConfirm(result) {
+        try {
+          const entries = [];
+          for (let i = 0; i < 4; i++) entries.push([result["bone" + i], result["weight" + i]]);
+          const weights = result.operation === "set" ? skinWeights(entries) : {};
+          if (result.operation === "set" && !Object.keys(weights).length) throw Error("请设置至少一个正权重，或选择清除权重。");
+          const updates = new Map();
+          for (const key of keys) updates.set(key, result.operation === "normalize" ? current(key) : weights);
+          if (armature) {
+            Undo.initEdit({elements: bones});
+            for (const [key, values] of updates) {
+              for (const bone of bones) bone.setVertexWeight(mesh, key, values[bone.uuid] || 0);
+            }
+          } else {
+            const next = {...mesh.lattice_weights};
+            for (const [key, values] of updates) {
+              if (Object.keys(values).length) next[key] = values;
+              else delete next[key];
+            }
+            Undo.initEdit({elements: [mesh]});
+            mesh.lattice_weights = next;
+          }
+          Undo.finishEdit("编辑 Lattice 蒙皮权重");
+          Canvas.updateView({elements: [mesh], element_aspects: {geometry: true}});
+          this.hide();
+        } catch (error) {
+          Blockbench.showQuickMessage(error.message, 3500);
+          return false;
+        }
+      },
+    }).show();
+  }
   function editJson() {
     stopPreview();
     const node = Group.first_selected || Locator.selected?.[0];
@@ -10173,6 +10326,66 @@
       },
     }).show();
   }
+  // Group pivots are absolute in the file. Build bind matrices from authored
+  // values, even if the timeline is already showing an animated pose.
+  function groupSkinPreview(skins, groups) {
+    if (!skins) return null;
+    const binds = new Map();
+    function bind(node) {
+      if (binds.has(node)) return binds.get(node);
+      const parent = sourceGroup(node);
+      const xyz = node.rotation.map(v => v * Math.PI / 180);
+      const matrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...xyz, node.mesh.rotation.order));
+      matrix.setPosition(...sub(node.origin, parent?.origin ?? [0, 0, 0]));
+      if (parent) matrix.premultiply(bind(parent));
+      binds.set(node, matrix);
+      return matrix;
+    }
+    const meshes = [];
+    for (const node of Mesh.all) {
+      if (!skins[node.uuid] || !node.mesh) continue;
+      const matrices = new Map(), vertices = [];
+      for (const [key, weights] of Object.entries(skins[node.uuid])) {
+        const influences = [];
+        for (const [id, weight] of Object.entries(skinWeights(Object.entries(weights)))) {
+          if (!matrices.has(id)) {
+            const group = groups.get(id);
+            matrices.set(id, {bone: group.mesh, inverse: bind(group).clone().invert().multiply(bind(node)),
+              current: new THREE.Matrix4()});
+          }
+          influences.push({matrix: matrices.get(id).current, weight});
+        }
+        vertices.push({key, influences, base: new THREE.Vector3().fromArray(node.vertices[key])});
+      }
+      meshes.push({node, matrices, vertices, offsets: {}, culled: node.mesh.frustumCulled});
+    }
+    const local = new THREE.Matrix4(), sum = new THREE.Vector3(), point = new THREE.Vector3();
+    return {
+      update() {
+        for (const {node, matrices, vertices, offsets} of meshes) {
+          local.copy(node.mesh.matrixWorld).invert();
+          for (const {bone, inverse, current} of matrices.values()) {
+            current.multiplyMatrices(local, bone.matrixWorld).multiply(inverse);
+          }
+          for (const {key, influences, base} of vertices) {
+            sum.set(0, 0, 0);
+            for (const {matrix, weight} of influences) sum.addScaledVector(point.copy(base).applyMatrix4(matrix), weight);
+            offsets[key] = sum.sub(base).toArray(offsets[key]);
+          }
+          const controller = node.preview_controller;
+          if (controller.displayDeformation) controller.displayDeformation(node, offsets);
+          else controller.updateGeometry(node, offsets);
+        }
+      },
+      restore() {
+        for (const {node, culled} of meshes) {
+          if (!node.mesh) continue;
+          node.preview_controller.updateGeometry(node);
+          node.mesh.frustumCulled = culled;
+        }
+      },
+    };
+  }
   function stopPreview() {
     if (!preview) return;
     const old = preview;
@@ -10180,6 +10393,7 @@
     ikTargetMarkersSuppressed = true;
     syncLibIkPreviewRow();
     old.restore();
+    old.skin?.restore();
     old.restoreHierarchy();
     old.overlay.removeFromParent
       ? old.overlay.removeFromParent()
@@ -10205,6 +10419,7 @@
       if (reason) throw Error(reason);
     }
     const libIk = !!data.ik;
+    const skin = groupSkinPreview(data.skins, groups);
     const hierarchy = [];
     // Java's editor keeps groups flat. Temporarily parent preview objects as a rig,
     // preserving their original scene parents and transforms for stop/export/Undo.
@@ -10703,6 +10918,10 @@
         positions.needsUpdate = true;
         entry.points.geometry.setDrawRange(0, entry.state.particles.length);
       }
+      if (skin) {
+        project.model_3d.updateMatrixWorld(true);
+        skin.update();
+      }
       for (const [obj, pose] of poses) {
         pose.appliedQ.copy(obj.quaternion);
         pose.appliedP.copy(obj.position);
@@ -10722,6 +10941,7 @@
     };
     preview = {
       project,
+      skin,
       overlay,
       texture,
       restore,
@@ -10742,14 +10962,14 @@
     title: "Lattice Model Components",
     author: "Lattice contributors",
     description:
-      "Lattice：骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
+      "Lattice：网格蒙皮、骨骼 IK、物理、粒子源、可调色光源与 Blockbench 预览；三种 Minecraft JSON 格式内嵌组件。",
     about:
-      "Lattice Model Components：在 Blockbench 中编辑与预览 Lattice 模型扩展，包含 lib IK、物理骨骼、粒子源、光源与本地保存自动同步。\n\n" +
+      "Lattice Model Components：在 Blockbench 中编辑与预览 Lattice 模型扩展，包含网格蒙皮、lib IK、物理骨骼、粒子源、光源与本地保存自动同步。\n\n" +
       "IK、物理与同步设置位于 LATTICE 侧栏；粒子源与光源参数位于原生“元素”面板。\n" +
-      "当前版本 0.5.0；最低支持 Blockbench 5.1.0，开发验证使用 Blockbench 5.1.0 与 5.2.4。\n\n" +
+      "当前版本 0.6.0；最低支持 Blockbench 5.1.0，开发验证使用 Blockbench 5.1.0 与 5.2.4。\n\n" +
       "本插件为单文件脚本，可通过 Blockbench 的“从文件加载插件”安装；文件名需与插件 id lattice_model_components 对应。",
     icon: "account_tree",
-    version: "0.5.0",
+    version: "0.6.0",
     min_version: "5.1.0",
     variant: "both",
     repository: "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
@@ -10792,6 +11012,7 @@
         }
       }
       properties.push(
+        new Property(Mesh, "object", "lattice_weights", {default: () => ({})}),
         new Property(Group, "object", "lattice_components", {
           default: () => ({}),
         }),
@@ -10852,6 +11073,7 @@
           "sports_baseball",
           editPhysics,
         ],
+        ["lattice_skin", "Lattice：模型蒙皮", "accessibility", editSkin],
         ["lattice_component_json", "Lattice：组件 JSON", "code", editJson],
         [
           "lattice_preview",
@@ -10863,11 +11085,17 @@
         const action = new Action(id, {
           name,
           icon,
-          condition: () => !!Project,
+          condition: () => !!Project && (id !== "lattice_skin" || (Modes.edit && Format.meshes)),
           click: guarded(fn),
         });
         actions.push(action);
         MenuBar.addAction(action, "tools");
+        if (id === "lattice_skin" && Mesh.prototype.menu) {
+          const menu = Mesh.prototype.menu;
+          const index = menu.structure.indexOf("set_vertex_weights");
+          menu.addAction(action, index >= 0 ? index : "");
+          listeners.push(() => menu.removeAction(action));
+        }
       }
       // Adding lights and emitters lives in the outliner "添加元素" dropdown
       // (the native add_element side menu); editing uses the native element panel.
@@ -10961,7 +11189,7 @@
       for (const event of ["undo", "redo", "init_edit"]) listen(Blockbench, event, () => {
         // Group Undo stores authored fields, never mesh quaternions. Keep the correction
         // until the next draw boundary instead of exposing a bare pose during interaction.
-        if (!preview?.libIk) stopPreview();
+        if (!preview?.libIk || preview.skin) stopPreview();
       });
       // Available for console diagnostics and repeatable real-host smoke tests; not persisted.
       window.LatticeModelComponents = {
@@ -11005,6 +11233,9 @@
     },
     onunload() {
       stopLiveSyncService();
+      skinDialog?.hide();
+      skinDialog?.delete();
+      skinDialog = null;
       disposeCoordinateToolbars();
       destroyLibIkUI();
       disposeLibIkBar();
