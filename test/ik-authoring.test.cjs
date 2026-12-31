@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const core = require("../kasuga_model_components.js");
+const core = require("../lattice_model_components.js");
 const copy = value => JSON.parse(JSON.stringify(value));
 const roles = ["j1", "j2", "j3", "j4", "j5", "j6", "tip", "goal"];
 // Minimal DOM boundary for form events; no layout/Blockbench claims are made here.
@@ -41,6 +41,65 @@ function fixture() {
   const bones = groups.map(g => ({ ...g.lattice_bone, id: g.uuid, name: g.name, parent: g.parent?.uuid ?? null,
     pivot: g.origin.slice(), rotation: g.rotation.slice(), components: {} }));
   return { groups, asset, ik, data: { version: 1, bones, emitters: [], lights: [], bindings: [], ik } };
+}
+function ikGroups(defs) {
+  const groups = defs.map((def, i) => ({
+    uuid: def.uuid || `80000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    name: def.name, origin: def.origin || [0, i * 8, 0], rotation: [0, 0, 0],
+    export: true, children: [], lattice_bone: def.role ? { ik_role: def.role } : {}, lattice_components: {},
+  }));
+  const byName = new Map(defs.map((def, i) => [def.name, groups[i]]));
+  defs.forEach((def, i) => {
+    if (!def.parent) return;
+    const parent = byName.get(def.parent);
+    if (!parent) throw Error("missing test parent " + def.parent);
+    groups[i].parent = parent; parent.children.push(groups[i]);
+  });
+  return groups;
+}
+function multiIk(specs, groups) {
+  const assets = specs.map((spec) => {
+    const asset = core.createIkAsset([...spec.links, spec.tip, spec.goal], spec.id);
+    asset.roles = [...new Set(asset.roles)];
+    spec.mutate?.(asset.chains[0]);
+    return asset;
+  });
+  const asset = assets[0];
+  for (const next of assets.slice(1)) {
+    asset.chains.push(...next.chains);
+    asset.targets.push(...next.targets);
+    asset.roles = [...new Set([...asset.roles, ...next.roles])];
+  }
+  return core.captureIk(asset, groups);
+}
+function ikData(ik, groups) {
+  return { version: 1, bones: groups.map(g => ({ ...g.lattice_bone, id: g.uuid, name: g.name,
+    parent: g.parent?.uuid ?? null, pivot: g.origin.slice(), rotation: g.rotation.slice(), components: {} })),
+    emitters: [], lights: [], bindings: [], ik: copy(ik) };
+}
+function overheadScenario() {
+  const groups = ikGroups([
+    { name: "arm1_j", role: "arm1_j" },
+    { name: "slide", role: "slide", parent: "arm1_j" },
+    { name: "arm_tip", role: "arm_tip", parent: "slide" },
+    { name: "cantilever", role: "cantilever", parent: "slide" },
+    { name: "goal1", role: "goal1" },
+    { name: "outer_w", role: "outer_w" },
+    { name: "attach_tip", role: "attach_tip", parent: "outer_w" },
+    { name: "goal2", role: "goal2", parent: "outer_w" },
+    { name: "internal_j", role: "internal_j" },
+    { name: "internal_tip", role: "internal_tip", parent: "internal_j" },
+  ]);
+  const specs = [
+    { id: "arm1", links: ["arm1_j", "slide"], tip: "arm_tip", goal: "goal1",
+      mutate: chain => {
+        chain.links[1] = { role: "slide", type: "PRISMATIC", reference: "BIND",
+          frame_orientation: [0, 0, 0, 1], axis: [1, 0, 0], min: -10, max: 10 };
+      } },
+    { id: "attach", links: ["outer_w"], tip: "attach_tip", goal: "cantilever" },
+    { id: "internal", links: ["internal_j"], tip: "internal_tip", goal: "goal2" },
+  ];
+  return { groups, specs };
 }
 function host(groups, metadata = {}) {
   const BarItems={},Toolbars={};
@@ -143,7 +202,7 @@ function host(groups, metadata = {}) {
     }
   }
   const modeSwitches = [];
-  const Modes = { id: "kasuga_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
+  const Modes = { id: "lattice_ik_mode", edit: false, options: { edit: { select() { modeSwitches.push("edit"); } } } };
   class Action {
     constructor(id, options) { Object.assign(this, { id, ...options }); this.node = new Node("div"); BarItems[id] = this; }
     update() {}
@@ -153,7 +212,7 @@ function host(groups, metadata = {}) {
   const Language = { data: {}, addTranslations(language, entries) { Object.assign(this.data, entries); } };
   const context = vm.createContext({ Group, Locator: { all: [] }, Modes,
     Vue,NumSlider,Toolbar,BarItems,Toolbars,Action,Menu,Language,
-    Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) },
+    Plugin: { register() {} }, Project: { lattice_metadata: copy(metadata) }, isApp: metadata.isApp === true,
     Canvas: { updateAll() {} }, Blockbench: { showMessageBox: value => errors.push(value.message), getIconNode: name => Object.assign(new Node("i"), {textContent: name}) },
     console: { error() {} },
     Dialog, guid: () => "30000000-0000-4000-8000-000000000001",
@@ -172,10 +231,10 @@ function host(groups, metadata = {}) {
     } } },
     Event: class { constructor(type) { this.type = type; } },
   });
-  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
   // Expose the actual host adapters without installing the unrelated editor GUI.
-  vm.runInContext(source.replace('  Plugin.register("kasuga_model_components", {',
-    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows,refreshConfig,setConfigPanel:value=>{configPanel=value}};\n  Plugin.register("kasuga_model_components", {'), context);
+  vm.runInContext(source.replace('  Plugin.register("lattice_model_components", {',
+    '  globalThis.hostApi = {capture, hydrate, exportModel, commitLibIk, createLibIk, renderLibIk, createLibIkPreviewRow, syncLibIkPreviewRow, nativeIkOutlinerCss, mountCoordinateToolbar,coordinateTransaction,disposeCoordinateToolbars,syncLibIkSelectionFromOutliner,updateIkArrows,clearIkArrows,refreshConfig,setConfigPanel:value=>{configPanel=value}};\n  Plugin.register("lattice_model_components", {'), context);
   return { api: context.hostApi, project: context.Project, groups: Group.all, Group, Modes, modeSwitches, errors, edits, dialogs, document: context.document,BarItems,Toolbars,panel };
 }
 
@@ -240,12 +299,149 @@ test("lib IK validation names chain fields and rejects unsupported or malformed 
     [d => d.ik.asset.chains[0].effector_offset.orientation = [0, 0, 0, 0], /effector_offset.orientation/],
     [d => d.ik.asset.targets[0].mask.rx = 1, /mask.rx.*boolean/],
     [d => d.ik.asset.targets[0].weights.orientation = -1, /weights.orientation/],
-    [d => d.bones[7].parent = d.bones[2].id, /source_role.*independent/],
+    [d => d.bones[7].parent = d.bones[2].id, /chain dependency cycle arm -> arm/],
     [d => d.ik.asset.targets[0].source_kind = "EXTERNAL", /only POSE \/ BONE/],
     [d => d.bones[6].components.ik = {}, /cannot mix legacy/],
     [d => d.ik.asset.unrecognized = {}, /unrecognized.*unsupported/],
   ];
   for (const [change, error] of changes) { const d = fixture().data; change(d); assert.throws(() => core.validate(d), error); }
+});
+
+test("IK goals may be empty Groups at any hierarchy depth", () => {
+  const f = fixture();
+  const outer = { uuid: "90000000-0000-4000-8000-000000000001", name: "outer_mount", parent: null,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  const mount = { uuid: "90000000-0000-4000-8000-000000000002", name: "mount", parent: outer,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [f.groups[7]], lattice_bone: {}, lattice_components: {} };
+  outer.children.push(mount); f.groups[7].parent = mount; f.groups.push(outer, mount);
+  const ik = core.captureIk(f.asset, f.groups), data = ikData(ik, f.groups);
+  assert.equal(ik.role_bindings.goal, f.groups[7].uuid);
+  assert.deepEqual(core.validate(data), data);
+});
+
+test("overhead-line chain dependencies accept topological order and reject wrong order", () => {
+  const { groups, specs } = overheadScenario();
+  const ik = multiIk(specs, groups), data = ikData(ik, groups);
+  assert.deepEqual(ik.asset.chains.map(chain => chain.id), ["arm1", "attach", "internal"]);
+  assert.deepEqual(core.validate(data), data);
+  assert.throws(() => multiIk([specs[0], specs[2], specs[1]], groups),
+    /chain internal depends on attach; chain attach must be declared before chain internal/);
+  assert.throws(() => multiIk([specs[1], specs[0], specs[2]], groups),
+    /chain attach depends on arm1; chain arm1 must be declared before chain attach/);
+});
+
+test("IK target dependency cycles report the full chain path", () => {
+  const direct = ikGroups([
+    { name: "self_j", role: "self_j" },
+    { name: "self_tip", role: "self_tip", parent: "self_j" },
+  ]);
+  assert.throws(() => multiIk([{ id: "self", links: ["self_j"], tip: "self_tip", goal: "self_j" }], direct),
+    /chain dependency cycle self -> self/);
+  const subgroup = ikGroups([
+    { name: "sub_j", role: "sub_j" },
+    { name: "sub_tip", role: "sub_tip", parent: "sub_j" },
+    { name: "sub_goal", role: "sub_goal", parent: "sub_j" },
+  ]);
+  assert.throws(() => multiIk([{ id: "sub", links: ["sub_j"], tip: "sub_tip", goal: "sub_goal" }], subgroup),
+    /chain dependency cycle sub -> sub/);
+  const mutual = ikGroups([
+    { name: "a_j", role: "a_j" }, { name: "a_tip", role: "a_tip", parent: "a_j" },
+    { name: "b_j", role: "b_j" }, { name: "b_tip", role: "b_tip", parent: "b_j" },
+  ]);
+  assert.throws(() => multiIk([
+    { id: "a", links: ["a_j"], tip: "a_tip", goal: "b_j" },
+    { id: "b", links: ["b_j"], tip: "b_tip", goal: "a_j" },
+  ], mutual), /chain dependency cycle a -> b -> a/);
+  const triple = ikGroups([
+    { name: "t_a_j", role: "t_a_j" }, { name: "t_a_tip", role: "t_a_tip", parent: "t_a_j" },
+    { name: "t_b_j", role: "t_b_j" }, { name: "t_b_tip", role: "t_b_tip", parent: "t_b_j" },
+    { name: "t_c_j", role: "t_c_j" }, { name: "t_c_tip", role: "t_c_tip", parent: "t_c_j" },
+  ]);
+  assert.throws(() => multiIk([
+    { id: "a", links: ["t_a_j"], tip: "t_a_tip", goal: "t_b_j" },
+    { id: "b", links: ["t_b_j"], tip: "t_b_tip", goal: "t_c_j" },
+    { id: "c", links: ["t_c_j"], tip: "t_c_tip", goal: "t_a_j" },
+  ], triple), /chain dependency cycle a -> b -> c -> a/);
+});
+
+test("IK targets with child Groups or cubes remain rejected", () => {
+  const f = fixture();
+  const child = { uuid: "90000000-0000-4000-8000-000000000003", name: "goal_child", parent: f.groups[7],
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  f.groups[7].children.push(child); f.groups.push(child);
+  assert.throws(() => core.captureIk(f.asset, f.groups), /goal Group must be empty/);
+  assert.throws(() => core.validate(ikData(f.ik, f.groups)), /goal Group must be empty/);
+  const cube = fixture();
+  cube.groups[7].children.push({ type: "cube" });
+  assert.throws(() => core.captureIk(cube.asset, cube.groups), /goal Group must be empty/);
+});
+
+test("unreferenced targets and zero-DOF or FIXED links do not create dependencies", () => {
+  const f = fixture();
+  const extra = { uuid: "90000000-0000-4000-8000-000000000004", name: "spare_goal", parent: f.groups[2],
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  f.groups[2].children.push(extra);
+  const next = core.appendIkTarget(f.ik, { id: extra.uuid, name: "spare_goal" });
+  extra.lattice_bone.ik_role = next.asset.targets.at(-1).source_role;
+  const groups = [...f.groups, extra], captured = core.captureIk(next.asset, groups),
+    data = ikData(captured, groups);
+  assert.equal(captured.asset.targets.length, 2);
+  assert.deepEqual(core.validate(data), data);
+
+  const fixedGroups = ikGroups([
+    { name: "fixed_j", role: "fixed_j" },
+    { name: "locked_j", role: "locked_j", parent: "fixed_j" },
+    { name: "hinge_j", role: "hinge_j", parent: "locked_j" },
+    { name: "f_tip", role: "f_tip", parent: "hinge_j" },
+    { name: "f_goal", role: "f_goal" },
+    { name: "fixed_marker", role: "fixed_marker", parent: "locked_j" },
+    { name: "other_j", role: "other_j" },
+    { name: "other_tip", role: "other_tip", parent: "other_j" },
+  ]);
+  const lockedDof = {
+    rotation: { x: { state: "LOCKED" }, y: { state: "LOCKED" }, z: { state: "LOCKED" } },
+  };
+  const fixedSpecs = [
+    { id: "other", links: ["other_j"], tip: "other_tip", goal: "fixed_marker" },
+    { id: "fixed_chain", links: ["fixed_j", "locked_j", "hinge_j"], tip: "f_tip", goal: "f_goal",
+      mutate: chain => {
+        chain.links[0] = { role: "fixed_j", type: "FIXED", reference: "BIND", frame_orientation: [0, 0, 0, 1] };
+        chain.links[1] = { role: "locked_j", type: "HINGE", reference: "BIND", frame_orientation: [0, 0, 0, 1],
+          axis: [0, 0, 1], reference_direction: [1, 0, 0], dof: lockedDof };
+        chain.solver.variable_scales = [1];
+      } },
+  ];
+  const fixedIk = multiIk(fixedSpecs, fixedGroups), fixedData = ikData(fixedIk, fixedGroups);
+  assert.deepEqual(fixedIk.asset.chains.map(chain => chain.id), ["other", "fixed_chain"]);
+  assert.deepEqual(core.validate(fixedData), fixedData);
+});
+
+test("createLibIk accepts nested empty goals and rejects non-empty goals", () => {
+  const f = fixture(), goal = f.groups[7];
+  const outer = { uuid: "90000000-0000-4000-8000-000000000005", name: "outer_mount", parent: null,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [], lattice_bone: {}, lattice_components: {} };
+  const mount = { uuid: "90000000-0000-4000-8000-000000000006", name: "mount", parent: outer,
+    origin: [0, 0, 0], rotation: [0, 0, 0], export: true, children: [goal], lattice_bone: {}, lattice_components: {} };
+  outer.children.push(mount); goal.parent = mount; f.groups.push(outer, mount);
+  const h = host(f.groups);
+  h.groups.forEach(g => { g.lattice_bone = {}; });
+  h.api.createLibIk();
+  const options = h.dialogs.at(-1).form.goal.options;
+  assert.equal(options[goal.uuid], goal.name);
+  assert.equal(options[outer.uuid], undefined);
+  assert.equal(options[mount.uuid], undefined);
+  h.dialogs.at(-1).onConfirm({ id: "nested", base: h.groups[0].uuid, tip: h.groups[6].uuid, goal: goal.uuid });
+  assert.deepEqual(h.errors, []);
+  const captured = h.api.capture().ik;
+  assert.equal(captured.role_bindings[captured.asset.targets[0].source_role], goal.uuid);
+
+  const bad = fixture();
+  bad.groups[7].children.push({ type: "cube" });
+  const hb = host(bad.groups);
+  hb.groups.forEach(g => { g.lattice_bone = {}; });
+  hb.api.createLibIk();
+  hb.dialogs.at(-1).onConfirm({ id: "bad", base: hb.groups[0].uuid, tip: hb.groups[6].uuid, goal: hb.groups[7].uuid });
+  assert.match(hb.errors[0], /目标必须是空 Group/);
 });
 
 test("lib IK collects tip ancestors then reverses them and validates rotated parents", () => {
@@ -404,7 +600,7 @@ function secondSkeleton() {
   return groups;
 }
 const describe = g => ({id: g.uuid, name: g.name, ik_role: g.lattice_bone?.ik_role});
-const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("kasuga-ik-chain"));
+const chainRows = root => root.querySelectorAll("li").filter(n => n.className.includes("lattice-ik-chain"));
 
 test("multi-chain append unions roles and exact UUID bindings without stealing names", () => {
   const f = fixture(), second = secondSkeleton(), groups = [...f.groups, ...second];
@@ -483,14 +679,14 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
   const f = fixture(), h = host(f.groups), empty = new Node("section");
   h.api.renderLibIk(empty);
   assert.equal(empty.querySelectorAll("h3").length, 0);
-  assert.equal(empty.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(empty.querySelectorAll("input").filter(n => n.id === "lattice-lib-ik-preview").length, 0);
   const row = h.api.createLibIkPreviewRow();
-  assert.equal(row.className, "kasuga-lib-ik-preview");
+  assert.equal(row.className, "lattice-lib-ik-preview");
   const label = row.children.find(n => n.tagName === "label");
   const input = row.children.find(n => n.tagName === "input");
   assert.equal(label.textContent, "IK 预览");
-  assert.equal(label.htmlFor, "kasuga-lib-ik-preview");
-  assert.equal(input.id, "kasuga-lib-ik-preview");
+  assert.equal(label.htmlFor, "lattice-lib-ik-preview");
+  assert.equal(input.id, "lattice-lib-ik-preview");
   assert.equal(input.type, "checkbox");
   assert.equal(input.className, "focusable_input toggle_switch");
   h.api.syncLibIkPreviewRow();
@@ -501,7 +697,7 @@ test("lib IK panel drops the DLS heading and mounts the preview toggle row", () 
   assert.equal(input.disabled, false);
   const filled = new Node("section"); assert.equal(h.api.renderLibIk(filled), true);
   assert.equal(filled.querySelectorAll("h3").length, 0);
-  assert.equal(filled.querySelectorAll("input").filter(n => n.id === "kasuga-lib-ik-preview").length, 0);
+  assert.equal(filled.querySelectorAll("input").filter(n => n.id === "lattice-lib-ik-preview").length, 0);
 });
 
 test("empty and multi-chain panels build the native tree and expand only the appended chain", () => {
@@ -510,7 +706,7 @@ test("empty and multi-chain panels build the native tree and expand only the app
   const empty = new Node("section");
   assert.equal(h.api.renderLibIk(empty), true);
   assert.equal(chainRows(empty).length, 0);
-  assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("kasuga-ik-toolbar")).length, 1);
+  assert.equal(empty.querySelectorAll("div").filter(n => n.className.includes("lattice-ik-toolbar")).length, 1);
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"arm", base:f.groups[0].uuid, tip:f.groups[6].uuid, goal:f.groups[7].uuid});
   h.api.createLibIk(); h.dialogs.at(-1).onConfirm({id:"second", base:second[0].uuid, tip:second[6].uuid, goal:""});
   assert.deepEqual(h.errors, []);
@@ -549,10 +745,10 @@ test("IK mode renders the lib IK empty panel with no legacy fields or prompts an
     assert.ok(!rendered.includes(legacy), legacy + " must not appear in IK mode");
   for (const key of ["target", "root", "target_position", "enabled", "iterations", "tolerance", "max_step", "minimum", "maximum"])
     assert.equal(root.querySelector(`[data-field="${key}"]`), undefined, key + " must not appear in IK mode");
-  assert.ok(root.querySelector(".kasuga-ik-toolbar"));
-  assert.ok(h.BarItems.kasuga_ik_add, "lib IK add toolbar action must be mounted");
+  assert.ok(root.querySelector(".lattice-ik-toolbar"));
+  assert.ok(h.BarItems.lattice_ik_add, "lib IK add toolbar action must be mounted");
   const before = h.dialogs.length;
-  h.BarItems.kasuga_ik_add.click();
+  h.BarItems.lattice_ik_add.click();
   assert.equal(h.dialogs.length, before + 1, "add toolbar must open the lib IK chain dialog");
   assert.match(h.dialogs.at(-1).title, /新建 lib IK/);
   const f2 = fixture(), h2 = host(f2.groups);
@@ -566,12 +762,161 @@ test("IK mode renders the lib IK empty panel with no legacy fields or prompts an
   assert.ok(h2.groups.every(g => !g.lattice_components.ik));
 });
 
+test("component panel uses LATTICE title and top-level IK/physics/sync tabs with retained content", () => {
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
+  assert.match(source, /name:\s*"LATTICE"/);
+  assert.ok(!source.includes('name: "Lattice 骨骼组件"'));
+  const f = fixture(), h = host(f.groups, { isApp: true });
+  h.groups.forEach((g) => (g.lattice_bone = {}));
+  const root = new Node("div"),
+    configPanel = {
+      node: root, toolbars: [], width: 350, folded: false, update() {},
+      addToolbar(toolbar, anchorId) {
+        const anchor = Node.all.findLast((n) => n.attributes.toolbar_id === anchorId && n.parentNode);
+        if (anchor) {
+          toolbar.label_node = Object.assign(new Node("p"), { className: "panel_toolbar_label", textContent: toolbar.name });
+          anchor.after(toolbar.label_node, toolbar.node);
+        }
+        this.toolbars.push(toolbar);
+      },
+    };
+  h.api.setConfigPanel(configPanel);
+  h.api.refreshConfig(true);
+  const find = (node, predicate, out = []) => {
+    if (typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) find(child, predicate, out);
+    return out;
+  };
+  const tabBar = root.children[0];
+  assert.ok((tabBar.className || "").split(" ").includes("lattice-tabs"));
+  const [ikTab, physicsTab, syncTab] = tabBar.children;
+  assert.deepEqual(tabBar.children.map((node) => node.textContent), ["IK 配置", "物理配置", "同步设置"]);
+  assert.ok((ikTab.className || "").split(" ").includes("is-active"));
+  assert.ok((physicsTab.className || "").split(" ").includes("lattice-tab"));
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
+  assert.equal(find(tabBar, (n) => n.id === "lattice-lib-ik-preview").length, 0);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
+  const modeBefore = h.Modes.id;
+  syncTab.onclick();
+  assert.equal(h.Modes.id, modeBefore);
+  assert.ok((syncTab.className || "").split(" ").includes("is-active"));
+  assert.ok(!(ikTab.className || "").split(" ").includes("is-active"));
+  const syncDetails = find(root, (n) => n.dataset?.section === "live-sync")[0];
+  assert.ok(syncDetails);
+  assert.ok((syncDetails.className || "").split(" ").includes("lattice-live-sync"));
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-service-status").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-client-status").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "live-port-input").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "restart-live-service").length);
+  assert.ok(find(syncDetails, (n) => n.dataset?.action === "choose-client").length);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "batch-sync").length, 0);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "live-command").length, 0);
+  assert.equal(find(syncDetails, (n) => n.dataset?.action === "copy-game-command").length, 0);
+  assert.ok(!find(syncDetails, (n) => /游戏内执行|同步全部已启用工程|（弹窗）/.test(n.textContent || "")).length);
+  for (const labelText of ["端口号", "游戏内id", "预览命令"]) {
+    const label = find(
+      syncDetails,
+      (n) =>
+        n.tagName === "label" &&
+        (n.className || "").split(" ").includes("lattice-label") &&
+        n.textContent === labelText,
+    )[0];
+    assert.ok(label, labelText + " must use the IK lattice-label");
+    assert.ok(
+      (label.parentNode?.className || "").split(" ").includes("lattice-field"),
+      labelText + " must be wrapped in a lattice-field",
+    );
+    assert.ok(
+      find(
+        label.parentNode,
+        (child) =>
+          child !== label &&
+          (child.tagName === "input" ||
+            (child.className || "").split(" ").includes("numeric_input")),
+      ).length,
+      labelText + " field must contain the input control",
+    );
+  }
+  assert.equal(
+    find(syncDetails, (n) => (n.className || "").split(" ").includes("lattice-live-label")).length,
+    0,
+  );
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
+  // Refresh events while on sync tab must keep the sync tab and its panel content.
+  h.api.refreshConfig(true);
+  assert.ok((find(root, (n) => n.dataset?.action === "sync-mode")[0].className || "").split(" ").includes("is-active"));
+  assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
+  find(root, (n) => n.dataset?.action === "ik-mode")[0].onclick();
+  assert.equal(h.Modes.id, modeBefore);
+  assert.ok((find(root, (n) => n.dataset?.action === "ik-mode")[0].className || "").split(" ").includes("is-active"));
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
+
+  // Physics tab keeps its DOM and uncommitted edits across a sync detour.
+  h.Modes.options.lattice_ik_mode = { select() { h.Modes.id = "lattice_ik_mode"; } };
+  h.Modes.options.lattice_physics_mode = { select() { h.Modes.id = "lattice_physics_mode"; } };
+  find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
+  assert.equal(h.Modes.id, "lattice_physics_mode");
+  const physicsBody = root.children[1].children[0];
+  assert.equal(physicsBody.dataset.tab, "physics");
+  assert.ok((physicsBody.className || "").split(" ").includes("lattice-tab-panel"));
+  const massRow = find(physicsBody, (n) => n.dataset?.field === "mass")[0];
+  const massInput = find(massRow, (n) => n.tagName === "input" && n.type === "number")[0];
+  massInput.value = "7";
+  massInput.oninput();
+  find(root, (n) => n.dataset?.action === "sync-mode")[0].onclick();
+  assert.equal(find(root, (n) => n.dataset?.field === "mass").length, 0);
+  h.api.refreshConfig(true);
+  find(root, (n) => n.dataset?.action === "physics-mode")[0].onclick();
+  assert.equal(h.Modes.id, "lattice_physics_mode");
+  assert.equal(root.children[1].children[0], physicsBody);
+  const restoredMassRow = find(root, (n) => n.dataset?.field === "mass")[0];
+  const restoredMassInput = find(restoredMassRow, (n) => n.tagName === "input" && n.type === "number")[0];
+  assert.equal(restoredMassInput, massInput);
+  assert.equal(restoredMassInput.value, "7");
+});
+
+test("plain edit mode defaults the panel to sync settings content", () => {
+  const f = fixture(), h = host(f.groups);
+  h.groups.forEach((g) => (g.lattice_bone = {}));
+  h.Modes.edit = true;
+  h.Modes.id = "edit";
+  const root = new Node("div"),
+    configPanel = {
+      node: root, toolbars: [], width: 350, folded: false, update() {},
+      addToolbar() {},
+    };
+  h.api.setConfigPanel(configPanel);
+  h.api.refreshConfig(true);
+  const find = (node, predicate, out = []) => {
+    if (typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) find(child, predicate, out);
+    return out;
+  };
+  const tabBar = root.children[0];
+  assert.ok((tabBar.className || "").split(" ").includes("lattice-tabs"));
+  const active = tabBar.children.find((node) => (node.className || "").split(" ").includes("is-active"));
+  assert.equal(active.dataset.tab, "sync");
+  assert.ok(find(root, (n) => n.dataset?.section === "live-sync").length);
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 0);
+  // IK configuration remains reachable from edit mode without leaving edit mode.
+  tabBar.children.find((node) => node.dataset.action === "ik-mode").onclick();
+  assert.equal(h.Modes.id, "edit");
+  const ikTabBar = root.children[0];
+  assert.ok((ikTabBar.children.find((node) => node.dataset.action === "ik-mode").className || "").split(" ").includes("is-active"));
+  assert.equal(find(root, (n) => n.id === "lattice-lib-ik-preview").length, 1);
+  assert.equal(find(root, (n) => n.dataset?.section === "live-sync").length, 0);
+});
+
 test("legacy IK editor strings and functions are removed from the plugin", () => {
-  const source = fs.readFileSync(require.resolve("../kasuga_model_components.js"), "utf8");
+  const source = fs.readFileSync(require.resolve("../lattice_model_components.js"), "utf8");
   for (const token of [
     "一键创建 IK 目标", "目标骨骼", "链根骨骼", "legacy IK 创建已停用", "菱形闭环",
     "editDiamonds", "createIkTarget", "createRodControls", "disableLegacyIkCreation",
-    "LEGACY_IK_CREATE_REASON", "DEFAULT_IK", "kasuga_diamonds", "move-target", "create-ik", "rod-controls",
+    "LEGACY_IK_CREATE_REASON", "DEFAULT_IK", "lattice_diamonds", "move-target", "create-ik", "rod-controls",
   ]) assert.ok(!source.includes(token), token + " must be removed from the legacy IK editor");
 });
 
@@ -617,8 +962,8 @@ test("outliner reuses scoped host CSS through imports and layers with nested CSS
   const restricted = {get cssRules() {throw Error("Cross-origin stylesheet");}};
   h.document.styleSheets = [{cssRules:[{cssRules:[{styleSheet:imported}]}]},restricted];
   const copied = h.api.nativeIkOutlinerCss();
-  assert.match(copied,/\.kasuga-ik-tree ul \{ position: relative;/);
-  assert.match(copied,/\.kasuga-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
+  assert.match(copied,/\.lattice-ik-tree ul \{ position: relative;/);
+  assert.match(copied,/\.lattice-ik-tree \.outliner_line_guide.*var\(--color-guidelines\)/);
   assert.doesNotMatch(copied,/#cubes_list|\.outliner_object/);
 });
 
@@ -781,7 +1126,7 @@ test("an IK target exists without a chain, exports, and can be attached later", 
 
 const setValue = (node, value) => { node.value = String(value); node.oninput(); };
 function axisFields(row, axis) {
-  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("lattice-field"));
   const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "旋转 " + axis));
   const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
     label.textContent === kind && (label.title || "").startsWith("旋转 " + axis + " ")));
@@ -793,7 +1138,7 @@ function axisFields(row, axis) {
   };
 }
 function translationFields(row, axis) {
-  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("kasuga-field"));
+  const fields = row.querySelectorAll("div").filter((node) => (node.className || "").includes("lattice-field"));
   const state = fields.find((node) => node.querySelectorAll("label").some((label) => label.textContent === "平移 " + axis));
   const limit = (kind) => fields.find((node) => node.querySelectorAll("label").some((label) =>
     label.textContent === kind && (label.title || "").startsWith("平移 " + axis + " ")));
@@ -1225,27 +1570,27 @@ test("outliner group selection expands its tree node without collapsing and node
   const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
   assert.equal(h.api.renderLibIk(root), true);
   // Collapse the chain first via its native opener.
-  const chainLi = treeNodeById(root, "kasuga-ik-arm");
+  const chainLi = treeNodeById(root, "lattice-ik-arm");
   assert.equal(chainLi.children[1].hidden, false);
   const opener = chainLi.children[0].children.find(n => n.className.includes("icon-open-state"));
   opener.onclick();
   const rootCollapsed = new Node("section");
   h.api.renderLibIk(rootCollapsed);
-  assert.equal(treeNodeById(rootCollapsed, "kasuga-ik-arm").children[1].hidden, true);
+  assert.equal(treeNodeById(rootCollapsed, "lattice-ik-arm").children[1].hidden, true);
   // Selecting j3's Group expands the chain and selects its joint row.
   h.Group.multi_selected = [h.groups[2]];
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root2 = new Node("section");
   h.api.renderLibIk(root2);
-  const expandedChain = treeNodeById(root2, "kasuga-ik-arm");
+  const expandedChain = treeNodeById(root2, "lattice-ik-arm");
   assert.equal(expandedChain.children[1].hidden, false);
-  const joint2 = treeNodeById(root2, "kasuga-ik-arm:joint:2");
+  const joint2 = treeNodeById(root2, "lattice-ik-arm:joint:2");
   assert.ok(outlinerHeader(joint2).className.includes("selected"));
   // Selecting again keeps it expanded (never toggles closed); only one node is selected.
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  assert.equal(treeNodeById(root3, "kasuga-ik-arm").children[1].hidden, false);
+  assert.equal(treeNodeById(root3, "lattice-ik-arm").children[1].hidden, false);
   assert.equal(root3.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected")).length, 1);
   // Unbound Group is a no-op.
@@ -1256,13 +1601,13 @@ test("outliner group selection expands its tree node without collapsing and node
   const beforeSelected = h.groups[2].selected;
   const root4 = new Node("section");
   h.api.renderLibIk(root4);
-  const tipLi = treeNodeById(root4, "kasuga-ik-arm:tip");
+  const tipLi = treeNodeById(root4, "lattice-ik-arm:tip");
   h.groups[6].select = function () { this.selected = true; };
   outlinerHeader(tipLi).onclick();
   assert.equal(h.groups[6].selected, true);
   const root5 = new Node("section");
   h.api.renderLibIk(root5);
-  assert.ok(outlinerHeader(treeNodeById(root5, "kasuga-ik-arm:tip")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root5, "lattice-ik-arm:tip")).className.includes("selected"));
   const selectedNodes = root5.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected"));
   assert.equal(selectedNodes.length, 1);
@@ -1277,18 +1622,18 @@ test("tree to outliner sync is reentrant-safe and recursive outliner selection d
     h.Group.multi_selected = [h.groups[3]];
     recursiveResult = h.api.syncLibIkSelectionFromOutliner();
   };
-  const joint1 = treeNodeById(root, "kasuga-ik-arm:joint:1");
+  const joint1 = treeNodeById(root, "lattice-ik-arm:joint:1");
   outlinerHeader(joint1).onclick();
   assert.equal(recursiveResult, false);
   const root2 = new Node("section");
   h.api.renderLibIk(root2);
-  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
-  assert.equal(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:3")).className.includes("selected"), false);
+  assert.ok(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:1")).className.includes("selected"));
+  assert.equal(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:3")).className.includes("selected"), false);
   // After the guarded call returns, normal outliner -> tree sync still works.
   assert.equal(h.api.syncLibIkSelectionFromOutliner(), true);
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  assert.ok(outlinerHeader(treeNodeById(root3, "kasuga-ik-arm:joint:3")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root3, "lattice-ik-arm:joint:3")).className.includes("selected"));
 });
 
 test("tree node clicks keep the current config mode while the outline button still switches to edit", () => {
@@ -1301,9 +1646,9 @@ test("tree node clicks keep the current config mode while the outline button sti
     };
   };
   f.groups.slice(0, 7).forEach(bindSelect);
-  outlinerHeader(treeNodeById(root, "kasuga-ik-arm:joint:1")).onclick();
+  outlinerHeader(treeNodeById(root, "lattice-ik-arm:joint:1")).onclick();
   assert.deepEqual(h.modeSwitches, []);
-  assert.equal(h.Modes.id, "kasuga_ik_mode");
+  assert.equal(h.Modes.id, "lattice_ik_mode");
   assert.equal(f.groups[1].selected, true);
   assert.deepEqual(h.Group.multi_selected, [f.groups[1]]);
   const root2 = new Node("section");
@@ -1311,21 +1656,21 @@ test("tree node clicks keep the current config mode while the outline button sti
   const selectedNodes = root2.querySelectorAll("div").filter(n => (n.className || "").includes("outliner_object") &&
     (n.className || "").includes("selected"));
   assert.equal(selectedNodes.length, 1);
-  assert.ok(outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:joint:1")).className.includes("selected"));
+  assert.ok(outlinerHeader(treeNodeById(root2, "lattice-ik-arm:joint:1")).className.includes("selected"));
   // Physics config mode also stays put for node clicks.
-  h.Modes.id = "kasuga_physics_mode";
-  outlinerHeader(treeNodeById(root2, "kasuga-ik-arm:tip")).onclick();
+  h.Modes.id = "lattice_physics_mode";
+  outlinerHeader(treeNodeById(root2, "lattice-ik-arm:tip")).onclick();
   assert.deepEqual(h.modeSwitches, []);
-  assert.equal(h.Modes.id, "kasuga_physics_mode");
+  assert.equal(h.Modes.id, "lattice_physics_mode");
   assert.equal(f.groups[6].selected, true);
   // In plain edit mode a node click still targets edit mode.
   h.Modes.id = "edit";
   const root3 = new Node("section");
   h.api.renderLibIk(root3);
-  outlinerHeader(treeNodeById(root3, "kasuga-ik-arm")).onclick();
+  outlinerHeader(treeNodeById(root3, "lattice-ik-arm")).onclick();
   assert.deepEqual(h.modeSwitches, ["edit"]);
   // The explicit "在大纲选择" button keeps switching to edit mode from config mode.
-  h.Modes.id = "kasuga_ik_mode";
+  h.Modes.id = "lattice_ik_mode";
   h.modeSwitches.length = 0;
   const root4 = new Node("section");
   h.api.renderLibIk(root4);
@@ -1333,4 +1678,213 @@ test("tree node clicks keep the current config mode while the outline button sti
   assert.ok(outlineButton);
   outlineButton.onclick();
   assert.deepEqual(h.modeSwitches, ["edit"]);
+});
+
+test("constant_channels validation accepts BONE targets and rejects malformed mixes", () => {
+  const constant = (overrides = {}) => ({
+    px: true, py: false, pz: true, rx: true, ry: true, rz: true, ...overrides,
+  });
+  const pose = () => ({ position: [160, 320, 0], orientation: [0, 0, 0, 1] });
+  const accepted = (mutate) => {
+    const d = fixture().data;
+    mutate(d.ik.asset.targets[0]);
+    return core.validate(d);
+  };
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_channels, undefined);
+  assert.equal(accepted(() => {}).ik.asset.targets[0].constant_pose, undefined);
+  const added = core.appendIkTarget(fixture().ik, { id: "40000000-0000-4000-8000-000000000001", name: "spare" });
+  assert.equal(added.asset.targets[1].constant_channels, undefined);
+  assert.equal(added.asset.targets[1].constant_pose, undefined);
+  // All-false is valid without a pose; active channels require a valid pose.
+  accepted((t) => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); });
+  accepted((t) => { t.constant_channels = constant(); t.constant_pose = pose(); });
+  accepted((t) => { t.constant_channels = constant({ rx: false, ry: false, rz: false }); t.constant_pose = pose(); });
+  const changes = [
+    [t => { t.constant_channels = null; }, /constant_channels: object required/],
+    [t => { t.constant_channels = constant({ extra: true }); }, /constant_channels.extra: unsupported field/],
+    [t => { t.constant_channels = { px: true, py: false }; }, /constant_channels.pz: boolean required/],
+    [t => { t.constant_channels = constant({ px: 1 }); }, /constant_channels.px: boolean required/],
+    [t => { t.constant_channels = constant({ rz: false }); }, /constant_channels: rotation channels rx\/ry\/rz must be equal/],
+    [t => { t.constant_channels = constant(); }, /constant_pose: required/],
+    [t => { t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_pose = pose(); }, /constant_pose: forbidden/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0], orientation: [0, 0, 0, 1] }; }, /constant_pose.position/],
+    [t => { t.constant_channels = constant(); t.constant_pose = { position: [0, 0, 0], orientation: [0, 0, 0, 0] }; }, /constant_pose.orientation/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "LEGACY_DIRECTION"; t.constant_channels = constant(); t.constant_pose = pose(); }, /constant_channels: only BONE/],
+    [t => { t.mode = "OTHER"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
+    [t => { t.source_kind = "CONSTANT"; t.constant_channels = constant({ px: false, pz: false, rx: false, ry: false, rz: false }); }, /constant_channels: only BONE/],
+  ];
+  for (const [change, error] of changes) {
+    const d = fixture().data; change(d.ik.asset.targets[0]);
+    assert.throws(() => core.validate(d), error);
+  }
+});
+
+test("constant channel toggle helper is atomic, whole-unit for rotation and clears both fields when off", () => {
+  const target = {
+    id: "goal_target",
+    mask: Object.fromEntries(["px", "py", "pz", "rx", "ry", "rz"].map(k => [k, true])),
+    weights: { position: 1, orientation: 1 },
+  };
+  let captures = 0;
+  const capture = () => { captures++; return { position: [16, 32, 48], orientation: [0, 0, 0, 1] }; };
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: false, ry: false, rz: false });
+  assert.deepEqual(target.constant_pose, { position: [16, 32, 48], orientation: [0, 0, 0, 1] });
+  core.ikSetTargetConstantChannel(target, "px", true, capture);
+  assert.equal(captures, 1);
+  core.ikSetTargetConstantChannel(target, "rz", true, capture);
+  assert.deepEqual(target.constant_channels, { px: true, py: false, pz: false, rx: true, ry: true, rz: true });
+  core.ikSetTargetConstantChannel(target, "px", false, capture);
+  assert.equal(target.constant_channels.px, false);
+  assert.ok(target.constant_pose);
+  core.ikSetTargetConstantChannel(target, "rx", false, capture);
+  assert.equal("constant_channels" in target, false);
+  assert.equal("constant_pose" in target, false);
+  assert.equal(captures, 1);
+  assert.ok(Object.values(target.mask).every(Boolean));
+  const bare = { id: "goal_target", mask: target.mask, weights: target.weights };
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true), /constant_pose: required/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.throws(() => core.ikSetTargetConstantChannel(bare, "py", true, () => { throw Error("goal missing"); }), /goal missing/);
+  assert.equal(bare.constant_channels, undefined);
+  assert.equal(bare.constant_pose, undefined);
+});
+
+test("constant target fields survive capture, hydrate, export and target id rename", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: true, ry: true, rz: true };
+  t.constant_pose = { position: [16, 32, 0], orientation: core.quaternionFromDegrees([10, 20, 30]) };
+  const ik = core.captureIk(f.asset, f.groups);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_channels), t.constant_channels);
+  assert.deepEqual(copy(ik.asset.targets[0].constant_pose), t.constant_pose);
+  const h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  assert.match(targetSet.children[0].textContent, /常量 px\/pz\/rx\/ry\/rz/);
+  const label = (scope, text) => scope.querySelectorAll("label").find(n => n.textContent === text);
+  const idInput = label(targetSet, "目标 id").parentNode.querySelectorAll("input")[0];
+  idInput.value = "renamed_goal"; idInput.oninput();
+  const editCoord = (scope, text, values) => {
+    const row = scope.querySelectorAll("div").find(n => n.dataset.coordinateLabel === text);
+    assert.ok(row, text + " row");
+    const inputs = row.querySelectorAll(".nslide");
+    assert.equal(inputs.length, 3);
+    inputs.forEach((input, i) => { input.value = String(values[i]); input.oninput(); });
+  };
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "");
+  editCoord(targetSet, "constant_pose 位置", [32, 64, 16]);
+  editCoord(targetSet, "constant_pose 旋转", [0, 45, 0]);
+  const toggle = (text) => label(targetSet, text).parentNode.querySelectorAll("input")[0];
+  assert.equal(toggle("X 读常量").checked, true);
+  assert.equal(toggle("朝向读常量").checked, true);
+  const x = toggle("X 读常量"); x.checked = false; x.oninput();
+  const rotation = toggle("朝向读常量"); rotation.checked = false; rotation.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const captured = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal(captured.id, "renamed_goal");
+  assert.equal(h.api.capture().ik.asset.chains[0].target_id, "renamed_goal");
+  assert.deepEqual(captured.constant_channels, { px: false, py: false, pz: true, rx: false, ry: false, rz: false });
+  assert.deepEqual(captured.constant_pose.position, [32, 32, 16]);
+  assert.deepEqual(captured.constant_pose.orientation, core.quaternionFromDegrees([0, 45, 0]));
+  assert.ok(Object.values(captured.mask).every(Boolean));
+  // Turning the final constant channel off deletes both fields on the live draft.
+  const next = new Node("section");
+  h.api.renderLibIk(next);
+  const nextSet = next.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 renamed_goal"));
+  const pz = label(nextSet, "Z 读常量").parentNode.querySelectorAll("input")[0];
+  assert.equal(pz.checked, true); pz.checked = false; pz.oninput();
+  next.querySelector("form").onsubmit({ preventDefault() {} });
+  const cleared = copy(h.api.capture().ik).asset.targets[0];
+  assert.equal("constant_channels" in cleared, false);
+  assert.equal("constant_pose" in cleared, false);
+  assert.ok(Object.values(cleared.mask).every(Boolean));
+  // Roundtrip through export remains exact.
+  const model = { elements: [] };
+  h.api.exportModel("bbmodel", { model });
+  assert.equal(core.validate(model.lattice), model.lattice);
+});
+
+test("constant channel toggles render in one row and gate constant_pose axes and orientation", () => {
+  const f = fixture(), t = f.asset.targets[0];
+  t.constant_channels = { px: true, py: false, pz: true, rx: false, ry: false, rz: false };
+  t.constant_pose = { position: [16, 32, 48], orientation: [0, 0, 0, 1] };
+  const ik = core.captureIk(f.asset, f.groups), h = host(f.groups, { ik }), root = new Node("section");
+  h.api.renderLibIk(root);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const row = targetSet.querySelectorAll(".lattice-constant-toggles")[0];
+  assert.ok(row, "single toggle row");
+  assert.ok(row.className.includes("lattice-row"));
+  const inputs = row.querySelectorAll("input");
+  assert.equal(inputs.length, 4);
+  assert.deepEqual(inputs.map(input => input.type), ["checkbox", "checkbox", "checkbox", "checkbox"]);
+  assert.deepEqual(inputs.map(input => input.attributes["aria-label"]),
+    ["X 轴读常量", "Y 轴读常量", "Z 轴读常量", "朝向读常量"]);
+  assert.deepEqual(row.querySelectorAll("label").map(label => label.textContent),
+    ["X 读常量", "Y 读常量", "Z 读常量", "朝向读常量"]);
+  assert.equal(inputs[0].checked, true);
+  assert.equal(inputs[1].checked, false);
+  assert.equal(inputs[2].checked, true);
+  assert.equal(inputs[3].checked, false);
+  const positionRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 位置"),
+    rotationRow = targetSet.querySelectorAll("div").find(n => n.dataset.coordinateLabel === "constant_pose 旋转");
+  assert.equal(positionRow.attributes["data-disabled-axes"], "y");
+  assert.equal(rotationRow.attributes["data-disabled-axes"], "xyz");
+  assert.equal(positionRow.querySelectorAll(".lattice-ik-coordinate-disabled").length, 1);
+  assert.equal(rotationRow.querySelectorAll(".lattice-ik-coordinate-disabled").length, 3);
+});
+
+test("target mask checkboxes render as two rows of three and still write t.mask", () => {
+  const f = fixture(), h = host(f.groups, { ik: f.ik }), root = new Node("section");
+  assert.equal(h.api.renderLibIk(root), true);
+  const targetSet = root.querySelectorAll("fieldset").find(n => n.children[0].textContent.startsWith("目标 arm_goal"));
+  assert.ok(targetSet);
+  const rows = targetSet.querySelectorAll(".lattice-mask-toggles");
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => row.querySelectorAll("label").map(label => label.textContent)),
+    [["mask.px", "mask.py", "mask.pz"], ["mask.rx", "mask.ry", "mask.rz"]]);
+  for (const row of rows) {
+    assert.ok(row.className.includes("lattice-row"));
+    assert.equal(row.querySelectorAll(".lattice-field").length, 3);
+    assert.deepEqual(row.querySelectorAll("input").map(input => input.attributes.type),
+      ["checkbox", "checkbox", "checkbox"]);
+  }
+  const inputs = rows.flatMap(row => row.querySelectorAll("input"));
+  assert.equal(inputs.length, 6);
+  assert.ok(inputs.every(input => input.checked === true));
+  const ry = rows[1].querySelectorAll("label").find(n => n.textContent === "mask.ry")
+    .parentNode.querySelectorAll("input")[0];
+  ry.checked = false; ry.oninput();
+  root.querySelector("form").onsubmit({ preventDefault() {} });
+  assert.deepEqual(h.errors, []);
+  const mask = copy(h.api.capture().ik).asset.targets[0].mask;
+  assert.deepEqual(mask, { px: true, py: true, pz: true, rx: true, ry: false, rz: true });
+});
+
+test("coordinate toolbar disabled axes ignore edits and follow setDisabledAxes", () => {
+  const h = host(fixture().groups), parent = new Node("section");
+  let values = [1, 2, 3];
+  const resource = h.api.mountCoordinateToolbar(parent, "门控坐标", () => values,
+    next => { values = copy(next); }, { panel: h.panel, disabledAxes: [false, true, false] });
+  assert.equal(resource.sliders[1].disabled, true);
+  assert.equal(resource.sliders[1].node.attributes["aria-disabled"], "true");
+  assert.equal(resource.sliders[0].disabled, false);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.setDisabledAxes([true, false, false]);
+  assert.equal(resource.sliders[0].disabled, true);
+  assert.equal(resource.sliders[1].disabled, false);
+  resource.sliders[0].change(n => n + 5);
+  assert.deepEqual(values, [1, 2, 3]);
+  resource.sliders[1].change(n => n + 5);
+  assert.deepEqual(values, [1, 7, 3]);
+  resource.dispose();
 });

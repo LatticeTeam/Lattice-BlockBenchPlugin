@@ -2,9 +2,9 @@
 import json, os, subprocess
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
-ROOT=Path(os.environ.get('KASUGA_QJ_OUTPUT','build/reports/qj-demo')).resolve()
+ROOT=Path(os.environ.get('LATTICE_QJ_OUTPUT','build/reports/qj-demo')).resolve()
 OUT=ROOT/'video-parts';OUT.mkdir(exist_ok=True)
-FONT=os.environ.get('KASUGA_QJ_FONT','/System/Library/Fonts/Hiragino Sans GB.ttc')
+FONT=os.environ.get('LATTICE_QJ_FONT','/System/Library/Fonts/Hiragino Sans GB.ttc')
 GAME=ROOT/'game/debug/qj-demo'
 def run(args):
     subprocess.run([str(a) for a in args],check=True,stdout=subprocess.DEVNULL)

@@ -1,4 +1,6 @@
 node_modules/
 build/
+# Agent browser workflow: cloned Blockbench source, web build, profiles, logs and run artifacts
+build/agent-browser/
 coverage/
 *.log

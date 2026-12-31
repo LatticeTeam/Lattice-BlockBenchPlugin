@@ -1,13 +1,27 @@
 {
-  "name": "kasugalib-blockbench-plugin",
+  "name": "lattice-blockbench-plugin",
   "version": "0.5.0",
   "description": "Blockbench plugin for editing Lattice model components",
   "private": true,
+  "homepage": "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LatticeTeam/Lattice-BlockBenchPlugin/issues"
+  },
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "test": "node --test test/components.test.cjs",
+    "test:agent-browser": "node --test test/agent-browser-tool.test.cjs",
+    "test:agent-browser:e2e": "node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs",
+    "agent:browser": "node tools/agent-browser.cjs",
+    "agent:browser:serve": "node tools/agent-browser.cjs serve",
+    "agent:browser:stop": "node tools/agent-browser.cjs stop",
+    "agent:browser:example": "node tools/agent-browser.cjs run tools/examples/lattice-panel-smoke.cjs",
     "test:host": "node test/blockbench-smoke.cjs",
     "test:lights": "node test/lights-host.cjs",
     "test:config": "node test/config-modes.cjs",
