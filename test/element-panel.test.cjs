@@ -355,8 +355,8 @@ test("plugin metadata and package manifest stay in sync", () => {
   const meta = source.slice(start, source.indexOf("    onload() {", start));
   assert.ok(start > 0 && meta.length > 0, "Plugin.register metadata block missing");
   assert.equal(pkg.name, "lattice-blockbench-plugin");
-  assert.equal(pkg.version, "0.5.0");
-  assert.ok(meta.includes('version: "0.5.0"'), "package.json version must match plugin version");
+  assert.equal(pkg.version, "0.6.0");
+  assert.ok(meta.includes('version: "0.6.0"'), "package.json version must match plugin version");
   assert.match(license, /Copyright \(c\) 2026 LatticeTeam/);
   assert.ok(meta.includes('icon: "account_tree"'), "built-in icon must be kept");
   assert.ok(meta.includes("about:"), "inline about metadata must be present");
